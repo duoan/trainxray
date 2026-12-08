@@ -185,7 +185,13 @@ flowchart TD
   - 跨进程：同一 kernel ≥3 个进程时比较近期混合分布（ARGUS L3 的单机版本）。
 - Prometheus `/metrics` + `/status`；`agent-anomalies.jsonl`；退出时写 `agent-summary.json`，并入 `summary.json["agent"]`。
 - 实测：contention demo 中 7 条实时异常全部落在被争用的窗口，738 条消息 0 丢失；agent 无监听时 collector 正常降级（GPU 测试覆盖）。开销（n=5）：compiled +0.87% vs flight +0.85%，eager +1.22% vs +1.21%，在噪声内。
-- 未完成：跨进程检测缺少多 GPU 实机验证（单卡上 SM 争用会同时拖慢所有进程，无法验证）；agent 侧触发 Perfetto 窗口与全量模式原生导出仍待做。
+- **触发式 Perfetto 窗口（2026-12-08）**：agent 链路改为双向，collector 的 worker 非阻塞读取 agent 指令。
+  - 触发方式：L1 时间维异常自动触发（每进程 30 s 冷却、最多 3 次，仍受 `TRAINXRAY_MAX_DUMPS` 约束），或手动 `trainxray trigger`（可按 pid）。
+  - 实测：contention demo 中异常触发的 dump（100k 事件，2.2 s）完全覆盖两个被标记窗口，并包含全部 480 个注入的 spin kernel；手动触发 dump 17,858 条事件。
+  - 调试记录：Python `json.dumps` 默认带空格，与 C++ 端的紧凑匹配不一致。现在两端都已兼容，并有端到端 GPU 测试覆盖。
+- 未完成：
+  - 跨进程检测缺少多 GPU 实机验证（单卡上 SM 争用会同时拖慢所有进程，无法验证）。
+  - 全量模式的原生 Perfetto 导出（Processor 流式写 TracePacket）仍待做。
 
 ---
 

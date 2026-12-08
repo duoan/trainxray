@@ -27,6 +27,7 @@ import json
 import math
 import signal
 import statistics
+import sys
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -45,9 +46,18 @@ def _socket_path(address: str) -> str:
     return "\0" + address[1:] if address.startswith("@") else address
 
 
+TRIGGER_MIN_INTERVAL_S = 30.0
+TRIGGER_MAX_PER_PID = 3
+
+
 class AgentState:
     def __init__(self, directory: Path | None = None):
         self.started = time.time()
+        # Set by Agent: send {"kind":"trigger"} to a collector; returns success.
+        self.send_trigger: Any = None
+        self.auto_triggers: dict[int, int] = defaultdict(int)
+        self.last_trigger: dict[int, float] = {}
+        self.triggers_sent: list[dict[str, Any]] = []
         self.directory = directory
         self.processes: dict[int, dict[str, Any]] = {}
         self.messages: dict[str, int] = defaultdict(int)
@@ -152,7 +162,27 @@ class AgentState:
                 past_scores.append(score)
             history.append((index, clusters))
         self.last_excess_ns[pid] = excess
+        if excess > 0:
+            self.maybe_trigger(pid, "anomaly")
         self.compare_processes()
+
+    def maybe_trigger(self, pid: int, reason: str) -> bool:
+        """Ask a collector to dump its raw-event ring (a Perfetto window) on an
+        L1 anomaly; rate-limited per process so a persistent slowdown costs
+        at most TRIGGER_MAX_PER_PID dumps."""
+        now = time.monotonic()
+        if self.send_trigger is None or self.auto_triggers[pid] >= TRIGGER_MAX_PER_PID:
+            return False
+        if now - self.last_trigger.get(pid, -1e9) < TRIGGER_MIN_INTERVAL_S:
+            return False
+        if not self.send_trigger(pid, reason):
+            return False
+        self.auto_triggers[pid] += 1
+        self.last_trigger[pid] = now
+        self.triggers_sent.append(
+            {"pid": pid, "reason": reason, "timestamp": time.time()}
+        )
+        return True
 
     def compare_processes(self) -> None:
         """Cross-process: same kernel on several processes, recent pooled mixtures."""
@@ -225,6 +255,7 @@ class AgentState:
             "anomaly_counts": dict(self.anomaly_counts),
             "recent_anomalies": list(self.anomalies)[-50:],
             "steps": self.steps,
+            "triggers_sent": self.triggers_sent[-50:],
         }
 
     def metrics(self) -> str:
@@ -396,9 +427,38 @@ class Agent:
         self.http = http
         self.directory = directory
         self.state = AgentState(directory)
+        self.state.send_trigger = self._send_trigger
+        self.writers: dict[int, asyncio.StreamWriter] = {}
         self.servers: list[asyncio.AbstractServer] = []
 
+    def _send_trigger(self, pid: int, reason: str) -> bool:
+        writer = self.writers.get(pid)
+        if writer is None or writer.is_closing():
+            return False
+        message = {"kind": "trigger", "reason": reason}
+        writer.write((json.dumps(message, separators=(",", ":")) + "\n").encode())
+        return True
+
+    def _trigger_request(self, message: dict[str, Any]) -> dict[str, Any]:
+        reason = str(message.get("reason") or "manual")
+        targets = (
+            [int(message["pid"])]
+            if message.get("pid") is not None
+            else sorted(self.writers)
+        )
+        sent = [pid for pid in targets if self._send_trigger(pid, reason)]
+        for pid in sent:
+            self.state.triggers_sent.append(
+                {"pid": pid, "reason": reason, "timestamp": time.time()}
+            )
+        return {
+            "kind": "trigger_ack",
+            "sent_to": sent,
+            "connected": sorted(self.writers),
+        }
+
     async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        pid = None
         try:
             while True:
                 line = await reader.readline()
@@ -408,10 +468,21 @@ class Agent:
                     message = json.loads(line)
                     if not isinstance(message, dict):
                         raise ValueError
+                    if message.get("kind") == "trigger_request":
+                        writer.write(
+                            (json.dumps(self._trigger_request(message)) + "\n").encode()
+                        )
+                        await writer.drain()
+                        continue
                     self.state.handle(message)
+                    if message.get("kind") == "hello":
+                        pid = int(message["pid"])
+                        self.writers[pid] = writer
                 except (ValueError, KeyError, TypeError):
                     self.state.invalid_messages += 1
         finally:
+            if pid is not None and self.writers.get(pid) is writer:
+                del self.writers[pid]
             writer.close()
 
     async def _http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -491,7 +562,12 @@ class Agent:
         await self.start()
         if ready_file is not None:
             ready_file.write_text(
-                json.dumps({"http_port": getattr(self, "http_port", None)})
+                json.dumps(
+                    {
+                        "http_port": getattr(self, "http_port", None),
+                        "socket": self.socket,
+                    }
+                )
             )
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -535,6 +611,40 @@ def main(argv: list[str] | None = None) -> int:
         Agent(args.socket, args.http, args.dir, args.nvml_period).run(args.ready_file)
     )
     return 0
+
+
+def trigger_main(argv: list[str] | None = None) -> int:
+    """`trainxray trigger`: ask the agent to dump a Perfetto window from collectors."""
+    import socket as socketlib
+
+    parser = argparse.ArgumentParser(
+        prog="trainxray trigger",
+        description="Ask running collectors (via the agent) to dump their recent raw-event ring",
+    )
+    parser.add_argument("--socket", default="@trainxray-agent")
+    parser.add_argument(
+        "--pid", type=int, default=None, help="Only this process (default: all)"
+    )
+    parser.add_argument("--reason", default="manual")
+    args = parser.parse_args(argv)
+    request = {"kind": "trigger_request", "reason": args.reason}
+    if args.pid is not None:
+        request["pid"] = args.pid
+    with socketlib.socket(socketlib.AF_UNIX, socketlib.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        try:
+            sock.connect(_socket_path(args.socket))
+        except OSError as error:
+            print(
+                f"trainxray trigger: cannot reach agent at {args.socket}: {error}",
+                file=sys.stderr,
+            )
+            return 2
+        sock.sendall((json.dumps(request) + "\n").encode())
+        reply = sock.makefile("r").readline()
+    ack = json.loads(reply) if reply else {}
+    print(json.dumps(ack))
+    return 0 if ack.get("sent_to") else 1
 
 
 if __name__ == "__main__":

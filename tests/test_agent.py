@@ -239,3 +239,118 @@ def test_gpu_managed_agent_flags_contended_window_live(tmp_path):
     for anomaly in temporal:
         worst[anomaly["window"]] += anomaly["excess_gpu_ns"]
     assert worst.most_common(1)[0][0] in contended
+    # The anomaly made the agent ask the collector for a Perfetto window.
+    assert any(t["reason"] == "anomaly" for t in agent["triggers_sent"])
+    dumps = [
+        json.loads(line)
+        for path in output.glob("triggers-*.jsonl")
+        for line in path.open()
+    ]
+    assert any(d["reason"] == "agent:anomaly" and d["events"] > 0 for d in dumps)
+
+
+def test_auto_trigger_is_rate_limited(monkeypatch):
+    from trainxray import agent as agent_module
+
+    sent = []
+    state = AgentState()
+    state.send_trigger = lambda pid, reason: sent.append((pid, reason)) or True
+    clock = [100.0]
+    monkeypatch.setattr(agent_module.time, "monotonic", lambda: clock[0])
+    assert state.maybe_trigger(1, "anomaly")
+    assert not state.maybe_trigger(1, "anomaly")  # within the interval
+    clock[0] += agent_module.TRIGGER_MIN_INTERVAL_S
+    assert state.maybe_trigger(1, "anomaly") and state.maybe_trigger(2, "anomaly")
+    for _ in range(5):
+        clock[0] += agent_module.TRIGGER_MIN_INTERVAL_S
+        state.maybe_trigger(1, "anomaly")
+    assert sent.count((1, "anomaly")) == agent_module.TRIGGER_MAX_PER_PID
+    state.send_trigger = lambda pid, reason: False  # collector gone
+    clock[0] += agent_module.TRIGGER_MIN_INTERVAL_S
+    assert not state.maybe_trigger(3, "anomaly") and state.auto_triggers[3] == 0
+
+
+def test_temporal_anomaly_triggers_dump():
+    state = AgentState()
+    sent = []
+    state.send_trigger = lambda pid, reason: sent.append((pid, reason)) or True
+    rng = random.Random(0)
+    for index in range(12):
+        feed(
+            state,
+            1,
+            index,
+            {"gemm": 1e5 * (1.6 if index == 9 else 1 + rng.uniform(-0.01, 0.01))},
+        )
+    assert sent == [(1, "anomaly")]
+    assert state.status()["triggers_sent"][0]["pid"] == 1
+
+
+def test_trigger_request_forwarded_to_collector(tmp_path):
+    ready = tmp_path / "ready.json"
+    address = f"@trainxray-test-{random.getrandbits(32)}"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "trainxray",
+            "agent",
+            "--socket",
+            address,
+            "--ready-file",
+            str(ready),
+        ]
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        assert json.loads(ready.read_text())["socket"] == address
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as collector:
+            collector.connect("\0" + address[1:])
+            collector.sendall(
+                (json.dumps({"kind": "hello", "pid": 77}) + "\n").encode()
+            )
+            time.sleep(0.3)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "trainxray",
+                    "trigger",
+                    "--socket",
+                    address,
+                    "--reason",
+                    "probe",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout)["sent_to"] == [77]
+            collector.settimeout(5)
+            assert (
+                collector.makefile("r").readline()
+                == '{"kind":"trigger","reason":"probe"}\n'
+            )
+        missing = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "trainxray",
+                "trigger",
+                "--socket",
+                address,
+                "--pid",
+                "5",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert missing.returncode == 1  # no such collector
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

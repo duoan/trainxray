@@ -379,6 +379,13 @@ torchrun --nproc-per-node 8 -m trainxray capture --flight --agent @trainxray-age
 
 In the contention demo above, all 7 live anomalies fall in the contended window, with 0 dropped messages. The agent's cost is within noise (`benchmarks/results/rtx5070ti-agent.json`, n=5): compiled +0.87% vs +0.85% without it, eager +1.22% vs +1.21%. The cross-process check is unit-tested but not yet validated on a multi-GPU host. On a single shared GPU, contention slows every process alike, so it is not a meaningful test there.
 
+**Triggered Perfetto windows.** The agent link is two-way:
+
+- **On an anomaly:** when the agent flags one in a process's window, it asks that collector to dump its raw-event ring (`triggers-PID.jsonl` reason `agent:anomaly`). The dump becomes a Perfetto window in the capture's trace. This is rate-limited to one dump per 30 s and at most 3 per process, and `TRAINXRAY_MAX_DUMPS` still caps the total.
+- **On demand:** `trainxray trigger --socket <agent>` dumps immediately, for every collector or just `--pid`. `capture --agent auto` prints the socket address to use.
+
+In the contention demo, the anomaly-triggered dump (100k events, 2.2 s) fully covers both flagged windows and contains all 480 injected spin kernels. Overhead is unchanged (`benchmarks/results/rtx5070ti-agent-trigger.json`, n=5, compiled): flight +0.82%, flight with the agent +0.83%.
+
 <details>
 <summary>Sample <code>summary.json</code> excerpt (<code>demo-provenance</code>)</summary>
 

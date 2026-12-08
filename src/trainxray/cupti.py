@@ -429,6 +429,12 @@ def capture(
     if agent == "auto":
         agent_process, agent_info = _start_agent(output, agent_http)
         env["TRAINXRAY_AGENT_SOCKET"] = agent_info["socket"]
+        print(
+            f"trainxray agent socket: {agent_info['socket']} "
+            f"(trainxray trigger --socket {agent_info['socket']})",
+            file=sys.stderr,
+            flush=True,
+        )
     elif agent is not None:
         env["TRAINXRAY_AGENT_SOCKET"] = agent
         agent_info = {"socket": agent, "managed": False}
@@ -669,6 +675,13 @@ def main() -> None:
     diagnose_parser.add_argument(
         "--html", type=Path, default=None, help="Write a rank x step heatmap here"
     )
+    trigger_parser = actions.add_parser(
+        "trigger",
+        help="Ask running flight-mode collectors (via the agent) to dump a Perfetto window",
+    )
+    trigger_parser.add_argument("--socket", default="@trainxray-agent")
+    trigger_parser.add_argument("--pid", type=int, default=None)
+    trigger_parser.add_argument("--reason", default="manual")
     agent_parser = actions.add_parser(
         "agent",
         help="Run a resident per-host agent (Prometheus /metrics, live detection)",
@@ -830,6 +843,13 @@ def main() -> None:
             if args.json:
                 args.json.write_text(json.dumps(result, indent=2, default=list) + "\n")
             raise SystemExit(0 if result.get("present") else 1)
+        if args.action == "trigger":
+            from trainxray.agent import trigger_main
+
+            forwarded = ["--socket", args.socket, "--reason", args.reason]
+            if args.pid is not None:
+                forwarded += ["--pid", str(args.pid)]
+            raise SystemExit(trigger_main(forwarded))
         if args.action == "agent":
             from trainxray.agent import main as agent_main
 

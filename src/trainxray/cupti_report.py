@@ -495,6 +495,7 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
                     "cross_process_scores",
                     "anomaly_counts",
                     "recent_anomalies",
+                    "triggers_sent",
                 )
             }
         except (ValueError, OSError, UnicodeError) as exc:

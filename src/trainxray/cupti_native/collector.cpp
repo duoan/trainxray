@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -173,13 +174,36 @@ std::vector<Cluster> cluster_durations(std::vector<double> values) {
 struct AgentLink {
   std::string address, hello;
   int fd = -1;
-  std::string outbox;
-  uint64_t sent = 0, dropped = 0, connects = 0;
+  std::string outbox, inbox;
+  uint64_t sent = 0, dropped = 0, connects = 0, commands = 0;
   std::chrono::steady_clock::time_point next_attempt{};
   static constexpr size_t kMaxOutbox = size_t(4) << 20;
 
   bool enabled() const { return !address.empty(); }
-  void close_link() { if (fd >= 0) { ::close(fd); fd = -1; } outbox.clear(); }
+  void close_link() { if (fd >= 0) { ::close(fd); fd = -1; } outbox.clear(); inbox.clear(); }
+  // Commands from the agent (one JSON object per line), read without blocking.
+  void poll(std::vector<std::string>& lines) {
+    if (fd < 0) return;
+    char buffer[4096];
+    while (true) {
+      ssize_t n = ::recv(fd, buffer, sizeof buffer, MSG_DONTWAIT);
+      if (n > 0) {
+        inbox.append(buffer, static_cast<size_t>(n));
+        if (inbox.size() > 65536) inbox.clear();  // misbehaving peer: drop, never grow
+        continue;
+      }
+      if (n == 0) { close_link(); return; }
+      if (errno != EAGAIN && errno != EWOULDBLOCK) close_link();
+      break;
+    }
+    size_t start = 0, end;
+    while ((end = inbox.find('\n', start)) != std::string::npos) {
+      lines.emplace_back(inbox.substr(start, end - start));
+      ++commands;
+      start = end + 1;
+    }
+    inbox.erase(0, start);
+  }
   void try_connect() {
     if (fd >= 0 || !enabled()) return;
     auto now = std::chrono::steady_clock::now();
@@ -880,6 +904,31 @@ struct Collector {
       free_ring[(free_head + free_count) % buffers.size()] = index; ++free_count;
     }
   }
+  // Agent-initiated flight dumps (L1 anomaly or `trainxray trigger`):
+  // {"kind":"trigger","reason":"..."}. Reason is sanitized; the dump budget
+  // (TRAINXRAY_MAX_DUMPS) still applies.
+  void handle_agent_commands() {
+    std::vector<std::string> lines;
+    agent.poll(lines);
+    for (const std::string& raw_line : lines) {
+      std::string line;  // tolerate `"kind": "trigger"` spacing
+      for (char ch : raw_line) if (ch != ' ' && ch != '\t') line += ch;
+      if (line.find("\"kind\":\"trigger\"") == std::string::npos) continue;
+      std::string reason = "agent";
+      size_t at = line.find("\"reason\":\"");
+      if (at != std::string::npos) {
+        std::string raw = line.substr(at + 10, 48);
+        std::string clean;
+        for (char ch : raw) {
+          if (ch == '"') break;
+          if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-' || ch == ':') clean += ch;
+        }
+        if (!clean.empty()) reason = "agent:" + clean;
+      }
+      std::lock_guard<std::mutex> lock(dump_mutex);
+      if (pending_dumps.size() < 16) pending_dumps.emplace_back(reason, -1);
+    }
+  }
   void run_worker() {
     calibrate_clock();
     auto next_clock = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -893,7 +942,10 @@ struct Collector {
       }
       if (have) parse(index);
       if (flight_mode) process_pending_dumps();
-      if (agent.enabled()) agent.pump();
+      if (agent.enabled()) {
+        agent.pump();
+        if (flight_mode) handle_agent_commands();
+      }
       drain_launch_stacks();
       if (std::chrono::steady_clock::now() >= next_clock) {
         calibrate_clock(); next_clock = std::chrono::steady_clock::now() + std::chrono::seconds(1);
