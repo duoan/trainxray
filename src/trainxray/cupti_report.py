@@ -460,6 +460,14 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
     from trainxray.distributions import kernel_distributions
 
     summary["kernel_distributions"] = kernel_distributions(events)
+    from trainxray.windows import kernel_windows, read_native_windows
+
+    if flight_mode:
+        summary["kernel_windows"] = read_native_windows(
+            sorted(capture_dir.glob("windows-*.jsonl")), issues
+        )
+    else:
+        summary["kernel_windows"] = kernel_windows(events)
     if manifest_path.exists():
         layer_summary["requested"] = bool(manifest.get("layers", False))
     else:

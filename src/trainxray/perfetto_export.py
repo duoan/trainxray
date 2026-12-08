@@ -39,7 +39,7 @@ _GPU_CATS = {"kernel", "memcpy", "memset"}
 _API_CATS = {"runtime", "driver", "synchronization"}
 
 
-def _varint(value: int) -> bytes:
+def _varint_slow(value: int) -> bytes:
     if value < 0:
         value &= (1 << 64) - 1
     out = bytearray()
@@ -51,6 +51,16 @@ def _varint(value: int) -> bytes:
         else:
             out.append(byte)
             return bytes(out)
+
+
+# Field tags, small IDs, lengths and counters dominate: serve them from a table.
+_SMALL_VARINTS = [_varint_slow(value) for value in range(1 << 14)]
+
+
+def _varint(value: int) -> bytes:
+    if 0 <= value < 16384:
+        return _SMALL_VARINTS[value]
+    return _varint_slow(value)
 
 
 def _tag(field_number: int, wire_type: int) -> bytes:

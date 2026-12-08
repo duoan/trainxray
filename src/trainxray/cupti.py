@@ -226,6 +226,7 @@ def capture(
     live_flush_s: float = 10.0,
     launch_stacks: bool = False,
     launch_sample: int = 1,
+    window_ms: int = 10_000,
 ) -> int:
     """Run one process with environment-only injection and validate its capture."""
     if operators and provenance:
@@ -249,6 +250,8 @@ def capture(
         raise ValueError("ring-events must be between 1000 and 2000000.")
     if not 0 <= max_dumps <= 100:
         raise ValueError("max-dumps must be between 0 and 100.")
+    if not 0 <= window_ms <= 3_600_000:
+        raise ValueError("window-ms must be between 0 (disabled) and 3600000.")
     if not 1 <= launch_sample <= 1_000_000:
         raise ValueError("launch-sample must be between 1 and 1000000.")
     if launch_stacks and mode == "flight":
@@ -283,6 +286,7 @@ def capture(
         env["TRAINXRAY_RING_EVENTS"] = str(ring_events)
         env["TRAINXRAY_MAX_DUMPS"] = str(max_dumps)
         env["TRAINXRAY_BASELINE_STEP"] = str(baseline_step)
+        env["TRAINXRAY_WINDOW_MS"] = str(window_ms)
     # The shim execs in place; children inherit the target PID and skip injection.
     shim = (
         "import os,sys,ctypes; "
@@ -530,6 +534,12 @@ def main() -> None:
         default=1,
         help="With --launch-stacks, walk the stack on every Nth top-level launch (default: 1)",
     )
+    run.add_argument(
+        "--window-ms",
+        type=int,
+        default=10_000,
+        help="With --flight, GPU-time window for online kernel cluster summaries (0 disables)",
+    )
     run.add_argument("--ring-events", type=int, default=100_000)
     run.add_argument("--max-dumps", type=int, default=5)
     run.add_argument("--baseline-step", type=int, default=10)
@@ -579,6 +589,7 @@ def main() -> None:
                     baseline_step=args.baseline_step,
                     launch_stacks=args.launch_stacks,
                     launch_sample=args.launch_sample,
+                    window_ms=args.window_ms,
                 )
             )
         elif args.action == "publish":

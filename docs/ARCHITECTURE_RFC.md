@@ -168,6 +168,16 @@ flowchart TD
 - 窗口 kernel 摘要相对原始事件压缩比 `≥ 1,000×`；双峰合成数据自动拆簇正确。
 - 强杀 Processor 时训练不受影响，健康账本正确记录丢失窗口。
 
+#### 进展：P0-a（2026-12-07）
+- **导出性能剖析**（eager 45 步，163k 事件，导出约 11 s）：`timeline.html` 约 5.6 s（其中约 3.8 s 是 674k 次 JSON 签名编码），Perfetto 编码约 3.6 s，JSONL 解析约 1.5 s。采集本身不是瓶颈。
+  - 已做：Perfetto varint 查表，编码 2.9 s → 2.2 s，输出逐字节一致。
+  - 已试并回退：timeline 编码改为 tuple 签名（反而更慢，5.0 s）、复用 JSONEncoder（无收益）。纯 Python 已到底，全量 trace 导出的根治方案留给 P0-b（原生 Processor 流式写 Perfetto）。
+- **窗口化 log-KDE（已实现）**：`windows.py` 为参考实现（valley 聚类、`(count, p50, p99)` 三元组、对数正态混合重建 + W1、仅标记变慢、按超额 GPU 时间排序窗口、首尾窗口排除），`collector.cpp` 在 flight 模式下在线实现同一聚类（`--window-ms`，默认 10 s），输出 `windows-PID.jsonl`。41 组随机输入下原生与 Python 结果完全一致（计数相同，分位数相对误差 ≤ 1e-12）。
+- **故障注入验证**：第一次注入用 side-stream GEMM，发现它与训练 kernel 串行执行，kernel 时长几乎不变（只表现为吞吐下降，属于 L1 信号）。改为用 16 个单 block spin kernel 并发占用 SM 后，排名第一的窗口（15.9 ms 超额，5 个 kernel 组）落在真值窗口内；另有一个较弱误报（3.45 ms，1 个组）。
+- **压缩**：128,739 个 kernel 事件 → 1,014 条聚类记录（206 KB，13 个 250 ms 窗口），约 130×。每个窗口的摘要大小取决于 kernel 组数而非窗口时长，因此默认 10 s 窗口下压缩比约按窗口长度线性增长；`≥ 1,000×` 的验收需在默认窗口的长跑中实测确认。
+- **开销与退出等待（X1，n=5）**：flight + 在线窗口：compiled +0.81%（CUPTI +0.84%），eager +1.19%（CUPTI +1.21%），RSS +37 MB。端到端 wall（含导出）：eager **2.4 s vs 14.6 s**（baseline 2.2 s），compiled 3.9 s vs 8.7 s。**always-on 路径的退出等待已基本消除**。
+- 剩余（P0-b）：UDS 常驻 Processor、多进程汇聚、触发式 Perfetto 窗口、全量模式原生导出。
+
 ---
 
 ### P1：零代码接入与自动训练语义（解决 G3）

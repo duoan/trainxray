@@ -212,6 +212,14 @@ def parse_args() -> argparse.Namespace:
         help="Optional step index to sleep on the CPU to demonstrate straggler detection.",
     )
     parser.add_argument("--stall-ms", type=float, default=60.0)
+    parser.add_argument(
+        "--gpu-contention-steps",
+        default=None,
+        metavar="START:END",
+        help="During steps [START, END), pin 16 SMs with single-block spin kernels on "
+        "side streams, slowing concurrent training kernels like a co-located tenant "
+        "(fail-slow demo for windowed kernel detection).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log-every", type=int, default=5)
     parser.add_argument("--device", default=None)
@@ -282,6 +290,13 @@ def main() -> None:
         flush=True,
     )
 
+    contention = None
+    if args.gpu_contention_steps and device.type == "cuda":
+        start_text, _, end_text = args.gpu_contention_steps.partition(":")
+        contention_range = range(int(start_text), int(end_text))
+        side_streams = [torch.cuda.Stream(device) for _ in range(16)]
+        contention = (contention_range, side_streams)
+
     cpu_gen = torch.Generator(device="cpu").manual_seed(args.seed)
     pin_memory = device.type == "cuda"
 
@@ -299,6 +314,10 @@ def main() -> None:
             step_t0 = time.perf_counter()
             timeline.begin_step(step)
 
+            if contention is not None and step in contention[0]:
+                for side_stream in contention[1]:
+                    with torch.cuda.stream(side_stream):
+                        torch.cuda._sleep(40_000_000)  # ~one step of GPU cycles
             timeline.phase("data_to_device")
             if step == args.inject_stall_step and args.stall_ms > 0:
                 time.sleep(args.stall_ms / 1000.0)

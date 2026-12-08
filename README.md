@@ -241,6 +241,19 @@ With `--baseline-step 8` and a simulated `80 ms` CPU data-loading stall injected
   1. `dump_index: 0` (`reason: "baseline"`, `step: 8`, `1,077` events)
   2. `dump_index: 1` (`reason: "straggler"`, `step: 60`, `85,142` events) — Step `60` spiked to **`86.191 ms`**, with phase breakdown isolating **`data_to_device: 80.818 ms`** (`forward_loss: 0.722 ms`, `backward: 3.777 ms`, `gradient_processing: 0.459 ms`, `optimizer: 0.270 ms`).
 
+### Always-on windowed kernel summaries (`--flight --window-ms`)
+
+In flight mode the native collector clusters every `(device, stream, kernel)` group in each GPU-time window online, using ARGUS-style log-KDE valley clustering. It writes only `(count, p50, p99)` per mode to `windows-PID.jsonl`, never the raw kernels. At export, each window is compared with the group's pooled mixture using Wasserstein-1 on rebuilt log-normal mixtures. Only slowdowns are flagged, and windows are ranked by excess GPU time. The same algorithm runs offline over full captures (`summary.json["kernel_windows"]`); tests check that the native and Python clustering agree exactly.
+
+Fail-slow demo: 16 SMs are pinned by a co-located spin kernel during steps 120–140.
+
+```bash
+uv run trainxray capture --flight --window-ms 250 --metrics-backend none --output trainxray_runs/demo-windows -- \
+  python examples/train_transformer.py --no-compile --steps 220 --log-every 1000 --gpu-contention-steps 120:140
+```
+
+128,739 kernel events become 1,014 cluster records (206 KB) over 13 windows. The top-ranked window (15.9 ms of excess kernel time across 5 kernel groups) is one of the two windows that contain the contention. A window's summary size depends on the number of kernel groups, not on the window length. So at the default `--window-ms 10000` the compression ratio grows roughly linearly beyond the ~130× seen with 250 ms windows. This is a single-rank temporal check; ARGUS's cross-rank comparison is roadmap P3.
+
 <details>
 <summary>Sample <code>summary.json</code> excerpt (<code>demo-provenance</code>)</summary>
 

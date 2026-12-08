@@ -5,6 +5,7 @@
 // neither callback calls CUPTI, allocates, parses records, or performs disk I/O.
 #include <cupti.h>
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -92,6 +93,78 @@ struct TorchSeq {
   }
 };
 struct FwdSeq { uint64_t seq; uint32_t thread, stack; };
+
+// ARGUS-style log-KDE valley clustering; the reference is trainxray/windows.py
+// (cluster_durations) and tests compare the two on identical input.
+struct Cluster { uint64_t count; double p50, p99; };
+constexpr size_t kClusterSamples = 256;
+constexpr int kClusterGrid = 64;
+double sorted_quantile(const double* v, size_t n, double fraction) {
+  double position = static_cast<double>(n - 1) * fraction;
+  size_t left = static_cast<size_t>(std::floor(position));
+  size_t right = left + 1 < n ? left + 1 : n - 1;
+  return v[left] + (v[right] - v[left]) * (position - static_cast<double>(left));
+}
+std::vector<Cluster> cluster_durations(std::vector<double> values) {
+  std::vector<Cluster> clusters;
+  for (double& value : values) value = std::max(value, 1.0);
+  std::sort(values.begin(), values.end());
+  const size_t n = values.size();
+  if (n == 0) return clusters;
+  auto triple = [&](size_t begin, size_t end) {
+    clusters.push_back({end - begin, sorted_quantile(values.data() + begin, end - begin, 0.5),
+                        sorted_quantile(values.data() + begin, end - begin, 0.99)});
+  };
+  const size_t min_side = std::max<size_t>(5, static_cast<size_t>(std::ceil(0.03 * static_cast<double>(n))));
+  if (n < 2 * min_side || values.front() == values.back()) { triple(0, n); return clusters; }
+  std::vector<double> logs(n);
+  for (size_t i = 0; i < n; ++i) logs[i] = std::log(values[i]);
+  std::vector<double> sample;
+  if (n <= kClusterSamples) sample = logs;
+  else {
+    sample.resize(kClusterSamples);
+    for (size_t i = 0; i < kClusterSamples; ++i)
+      sample[i] = sorted_quantile(logs.data(), n, static_cast<double>(i) / (kClusterSamples - 1));
+  }
+  const double m = static_cast<double>(sample.size());
+  long double mean = 0, var = 0;
+  for (double x : sample) mean += x;
+  mean /= m;
+  for (double x : sample) var += (x - mean) * (x - mean);
+  const double std_dev = std::sqrt(static_cast<double>(var / (m - 1)));
+  const double bandwidth = std::max(0.05, 1.06 * std_dev * std::pow(m, -0.2));
+  const double low = sample.front() - 3 * bandwidth, high = sample.back() + 3 * bandwidth;
+  const double step = (high - low) / (kClusterGrid - 1);
+  double grid[kClusterGrid], density[kClusterGrid];
+  for (int i = 0; i < kClusterGrid; ++i) {
+    grid[i] = low + step * i;
+    long double sum = 0;
+    for (double x : sample) { double z = (grid[i] - x) / bandwidth; sum += std::exp(-0.5 * z * z); }
+    density[i] = static_cast<double>(sum);
+  }
+  std::vector<size_t> cuts;
+  size_t previous_cut = 0;
+  double previous_boundary = 0;
+  for (int i = 1; i < kClusterGrid - 1; ++i) {
+    if (!(density[i] < density[i - 1] && density[i] <= density[i + 1])) continue;
+    size_t cut = static_cast<size_t>(std::lower_bound(logs.begin(), logs.end(), grid[i]) - logs.begin());
+    if (cut - previous_cut < min_side || n - cut < min_side) continue;
+    if (!cuts.empty() && grid[i] - previous_boundary < 2.0 * bandwidth) continue;
+    cuts.push_back(cut);
+    previous_cut = cut;
+    previous_boundary = grid[i];
+  }
+  size_t begin = 0;
+  for (size_t cut : cuts) { triple(begin, cut); begin = cut; }
+  triple(begin, n);
+  return clusters;
+}
+
+struct WindowAgg {
+  uint32_t device = 0, stream = 0, name_id = 0;
+  uint32_t seen = 0;
+  uint64_t samples[kClusterSamples] = {};
+};
 struct BwdSeq { uint32_t correlation, thread; uint64_t seq; };
 
 struct Collector {
@@ -148,6 +221,12 @@ struct Collector {
   size_t marker_ring_head = 0, marker_ring_count = 0;
   std::unordered_map<uint64_t, KernelAgg> kernel_aggs;
   std::unordered_map<uint32_t, DeviceAgg> device_aggs;
+  // Online windowed kernel summaries (flight mode): one reservoir per kernel key
+  // for the current GPU-time window, clustered and written at window rollover.
+  uint64_t window_ns = 0, window_origin = 0, current_window = UINT64_MAX;
+  uint64_t window_late = 0, windows_flushed = 0, window_records = 0;
+  std::unordered_map<uint64_t, WindowAgg> window_aggs;
+  FILE* windows_out = nullptr;
   std::vector<std::pair<std::string, int64_t>> pending_dumps;
 
   void fail(const std::string& message) {
@@ -278,6 +357,55 @@ struct Collector {
       }
     }
     d.batch_intervals.clear();
+  }
+  void flush_window() {
+    if (!windows_out || window_aggs.empty()) return;
+    std::string line;
+    for (const auto& kv : window_aggs) {
+      const WindowAgg& a = kv.second;
+      size_t m = a.seen < kClusterSamples ? a.seen : kClusterSamples;
+      std::vector<double> durations(a.samples, a.samples + m);
+      std::vector<Cluster> clusters = cluster_durations(std::move(durations));
+      const char* name = a.name_id < id_to_name.size() ? id_to_name[a.name_id].c_str() : "";
+      line = "{\"window\":" + std::to_string(current_window) + ",\"pid\":" + std::to_string(pid) +
+        ",\"device\":" + std::to_string(a.device) + ",\"stream\":" + std::to_string(a.stream) +
+        ",\"name\":" + quote(name) + ",\"count\":" + std::to_string(a.seen) + ",\"clusters\":[";
+      // Counts scale from the reservoir to the window's full population.
+      uint64_t assigned = 0;
+      for (size_t i = 0; i < clusters.size(); ++i) {
+        uint64_t count = i + 1 == clusters.size() ? a.seen - assigned
+          : static_cast<uint64_t>(std::llround(static_cast<double>(clusters[i].count) * a.seen / m));
+        assigned += count;
+        char buffer[96];
+        std::snprintf(buffer, sizeof buffer, "%s[%llu,%.1f,%.1f]", i ? "," : "",
+                      (unsigned long long)count, clusters[i].p50, clusters[i].p99);
+        line += buffer;
+      }
+      line += "]}\n";
+      window_records += clusters.size();
+      if (std::fwrite(line.data(), 1, line.size(), windows_out) != line.size()) { fail("cannot write windows"); break; }
+    }
+    window_aggs.clear();
+    ++windows_flushed;
+  }
+  void write_window_meta() {
+    if (!windows_out) return;
+    std::fprintf(windows_out,
+      "{\"kind\":\"window_meta\",\"pid\":%d,\"origin_ns\":%llu,\"window_ns\":%llu,"
+      "\"windows\":%llu,\"records\":%llu,\"late_events\":%llu}\n",
+      pid, (unsigned long long)window_origin, (unsigned long long)window_ns,
+      (unsigned long long)windows_flushed, (unsigned long long)window_records,
+      (unsigned long long)window_late);
+  }
+  void window_add(uint64_t key, uint32_t device, uint32_t stream, uint32_t name_id, uint64_t start, uint64_t dur) {
+    if (!window_origin) window_origin = start;
+    uint64_t w = start >= window_origin ? (start - window_origin) / window_ns : 0;
+    if (current_window == UINT64_MAX) current_window = w;
+    if (w > current_window) { flush_window(); current_window = w; }
+    else if (w < current_window || start < window_origin) ++window_late;  // folded into the current window
+    WindowAgg& a = window_aggs[key];
+    if (a.seen == 0) { a.device = device; a.stream = stream; a.name_id = name_id; }
+    reservoir_push(a.samples, a.seen, dur);
   }
   void finalize_device_intervals() {
     for (auto& kv : device_aggs) flush_device_intervals(kv.second);
@@ -608,6 +736,7 @@ struct Collector {
         if (dur < k.min_ns) k.min_ns = dur;
         if (dur > k.max_ns) k.max_ns = dur;
         reservoir_push(k.reservoir, k.reservoir_n, dur);
+        if (window_ns) window_add(key, device, stream, name_id, start, dur);
       }
       if (index == 0 || index == 1 || index == 2) {
         DeviceAgg& d = device_aggs[device];
@@ -698,6 +827,12 @@ struct Collector {
     if (check(cuptiActivityGetNumDroppedRecords(nullptr, 0, &lost), "query final dropped records")) dropped += lost;
     calibrate_clock();
     if (flight_mode) write_aggregate(true);
+    if (windows_out) {
+      flush_window();
+      write_window_meta();
+      if (std::fclose(windows_out) != 0) fail("cannot close windows");
+      windows_out = nullptr;
+    }
     drain_launch_stacks();
     if (stacks_out && std::fclose(stacks_out) != 0) fail("cannot close stack definitions");
     stacks_out = nullptr;
@@ -901,6 +1036,7 @@ extern "C" int InitializeInjection() {
         c.marker_ring_capacity = c.ring_capacity < 50000 ? c.ring_capacity : 50000;
         c.max_dumps = env_number("TRAINXRAY_MAX_DUMPS", 5, 0, 100);
         c.event_ring.resize(c.ring_capacity);
+        c.window_ns = env_number("TRAINXRAY_WINDOW_MS", 10000, 0, 3600000) * 1000000ULL;
         c.marker_ring.resize(c.marker_ring_capacity);
       }
       std::filesystem::create_directories(c.directory);
@@ -927,6 +1063,10 @@ extern "C" int InitializeInjection() {
           std::fclose(c.markers); c.markers = nullptr;
           std::fclose(c.events); c.events = nullptr;
           throw std::runtime_error("cannot open triggers output");
+        }
+        if (c.window_ns) {
+          c.windows_out = std::fopen((c.directory + "/windows-" + std::to_string(c.pid) + ".jsonl").c_str(), "w");
+          if (!c.windows_out) throw std::runtime_error("cannot open windows output");
         }
       }
       if (c.launch_stacks && c.py.ok) {
@@ -1033,6 +1173,19 @@ extern "C" int trainxray_pop() {
     } else external_stack.pop_back();
   }
   return static_cast<int>(result);
+}
+
+// Test hook: the online clustering, callable through ctypes. Writes up to
+// max_clusters (count, p50_ns, p99_ns) triples; returns the cluster count.
+extern "C" size_t trainxray_cluster_durations(const double* durations, size_t n,
+                                              double* out, size_t max_clusters) {
+  std::vector<Cluster> clusters = cluster_durations(std::vector<double>(durations, durations + n));
+  for (size_t i = 0; i < clusters.size() && i < max_clusters; ++i) {
+    out[3 * i] = static_cast<double>(clusters[i].count);
+    out[3 * i + 1] = clusters[i].p50;
+    out[3 * i + 2] = clusters[i].p99;
+  }
+  return clusters.size();
 }
 
 extern "C" int trainxray_trigger_dump(const char* reason, int64_t step) {
