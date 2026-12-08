@@ -566,7 +566,9 @@ def diagnose(
             if span
             else {"rank_specific_kernels": [], "outlier_kernels": []}
         )
-        results.append({**episode, "l2": l2, "l3": l3})
+        results.append(
+            {**episode, "l2": l2, "l3": l3, "span_ns": list(span) if span else None}
+        )
     medians = {
         rank: statistics.median(v for _, v in s[2:]) if len(s) > 2 else None
         for rank, s in series.items()

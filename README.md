@@ -269,6 +269,19 @@ uv run trainxray capture --flight --auto-steps -- python examples/plain_train.py
 
 `examples/plain_train.py` has no trainxray code. All 60 steps are found, and the injected 80 ms stall at step 40 lands in `data` (80.9 ms) and is flagged as a straggler. On the compiled Transformer example, run with `--no-timeline`, the median steady-state step is 9.360 ms auto vs 9.291 ms manual (0.7% apart), with 0 recompiles. Overhead is within noise of plain flight mode (`benchmarks/results/rtx5070ti-auto-steps.json`): compiled +0.81% vs +0.87%, eager +1.19% vs +1.19%. Phase durations are host-side spans, so time spent blocked on a full CUDA launch queue lands in whichever phase hits it. Use GPU markers or kernel layers for device-side phase cost.
 
+### Device layer: NVML metrics and profiling-permission probe (default)
+
+GPU performance counters are often off-limits. On this host the driver sets `RmProfilingAdminOnly=1`, and in production DCGM may already hold them. NVML needs no such privileges, so `capture` polls every device from the *parent* process at 100 ms (`--device-period-ms`, `--no-device-metrics`). It records utilization, SM and memory clocks, power, temperature, memory used, and **clock-event (throttle) reasons**, writing them to `device-metrics.jsonl`. Perfetto gets per-device counter tracks plus a slowdown-reason track. A non-destructive probe states what hardware profiling would work here and why not (`summary.json["device"]["hardware_profiling"]`).
+
+Detector findings carry a `device_condition` for their time span (flagged kernel windows and distributed episodes). It says whether the device was throttled, which reasons, clocks and power. It records the device's state, not the cause. With the same 900-step eager run:
+
+| scenario | top flagged window | device condition |
+| --- | --- | --- |
+| co-located GEMM burn for 3 s | +185.7 ms excess kernel time | `sw_power_cap` 100% of the window, 300 W |
+| 16 SMs pinned by spin kernels | +49.5 ms | no slowdown reason, 271 W: contention, not the device |
+
+`trainxray agent --nvml-period 1` exports the same values as Prometheus gauges (`trainxray_gpu_sm_clock_mhz`, `trainxray_gpu_power_watts`, `trainxray_gpu_clock_event_reason{reason=...}`, …). CUPTI PC sampling and PM sampling need counter access. They are not implemented yet, because this host can't run or validate them. The probe reports the exact blocker (`NVreg_RestrictProfilingToAdminUsers=0` or `CAP_SYS_ADMIN`; pause DCGM profiling).
+
 ### Compile-cache-compatible module provenance (default)
 
 Every capture wraps Inductor's kernel-metadata hook through the injected `sitecustomize`. Each kernel launch in the generated wrapper gets one more comment line: the origin nodes' module paths and classes, user source frames, ATen ops, and forward/backward flag, as compact JSON. Because this lives inside the generated code, **it is stored in Inductor's FX graph cache**. A later process that hits the cache loads the same code, comments included, so caches stay on and nothing recompiles. The comment doesn't change any cache key. Generated modules loaded by the process are listed in `compiled-modules-PID.jsonl` and parsed as text, never imported. Inductor-named triton kernels resolve by CUPTI name. Extern kernels (cuBLAS, cuDNN, flash attention) resolve through their launch site in the generated module, so they need `--launch-stacks`. `summary.json["static_provenance"]` holds GPU time by module (forward/backward) and by user source line. Kernels fused across modules go to the lowest common module.

@@ -89,7 +89,9 @@ def test_persistent_degradation_from_change_point():
 
 def test_l3_flags_rank_with_slower_shared_kernel_and_l4_overlap():
     result = diagnose(*synthetic(culprit=0, slow_kernel_rank=2))
-    found = {(o["rank"], o["kernel"]) for o in result["l3_whole_run"]["outlier_kernels"]}
+    found = {
+        (o["rank"], o["kernel"]) for o in result["l3_whole_run"]["outlier_kernels"]
+    }
     assert (2, "shared_gemm") in found  # slower shared kernel
     assert (0, "volta_sgemm_compute") in found  # the culprit's slow episode compute
     assert not any(rank in (1, 3) for rank, _ in found)

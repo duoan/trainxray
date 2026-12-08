@@ -70,6 +70,7 @@ class AgentState:
         self.windows_closed: dict[int, int] = defaultdict(int)
         self.last_excess_ns: dict[int, float] = defaultdict(float)
         self.kernel_gpu_ns: dict[tuple, float] = defaultdict(float)
+        self.devices: dict[int, dict[str, Any]] = {}
 
     # -- message handling ---------------------------------------------------
 
@@ -320,6 +321,46 @@ class AgentState:
             "Steps flagged as stragglers by the in-process MAD detector.",
             [(ident(pid), v) for pid, v in self.straggler_steps.items()],
         )
+        for key, name, help_text in (
+            ("sm_clock_mhz", "trainxray_gpu_sm_clock_mhz", "SM clock (NVML)."),
+            ("power_w", "trainxray_gpu_power_watts", "Board power (NVML)."),
+            ("temp_c", "trainxray_gpu_temperature_celsius", "GPU temperature (NVML)."),
+            (
+                "util_gpu",
+                "trainxray_gpu_utilization_percent",
+                "GPU utilization (NVML).",
+            ),
+            (
+                "mem_used_mb",
+                "trainxray_gpu_memory_used_mb",
+                "Device memory used (NVML).",
+            ),
+        ):
+            metric(
+                name,
+                "gauge",
+                help_text,
+                [
+                    ({"device": d}, float(row[key]))
+                    for d, row in sorted(self.devices.items())
+                    if row.get(key) is not None
+                ],
+            )
+        from trainxray.device_metrics import THROTTLE_REASONS
+
+        metric(
+            "trainxray_gpu_clock_event_reason",
+            "gauge",
+            "1 when NVML reports this clock-event (throttle) reason now.",
+            [
+                (
+                    {"device": d, "reason": reason},
+                    float(reason in (row.get("clock_reasons") or [])),
+                )
+                for d, row in sorted(self.devices.items())
+                for reason in THROTTLE_REASONS.values()
+            ],
+        )
         top = sorted(self.kernel_gpu_ns.items(), key=lambda kv: kv[1], reverse=True)
         samples = []
         for (pid, device, stream, name), _ in top[:TOP_KERNEL_SERIES]:
@@ -343,7 +384,14 @@ class AgentState:
 
 
 class Agent:
-    def __init__(self, socket: str, http: str | None, directory: Path | None):
+    def __init__(
+        self,
+        socket: str,
+        http: str | None,
+        directory: Path | None,
+        nvml_period_s: float = 1.0,
+    ):
+        self.nvml_period_s = nvml_period_s
         self.socket = socket
         self.http = http
         self.directory = directory
@@ -400,7 +448,26 @@ class Agent:
         finally:
             writer.close()
 
+    async def _poll_devices(self) -> None:
+        from trainxray.device_metrics import Nvml
+
+        try:
+            nvml = Nvml()
+        except (OSError, RuntimeError, AttributeError):
+            return
+        while True:
+            for index in range(len(nvml.handles)):
+                try:
+                    self.state.devices[index] = nvml.sample(index)
+                except Exception:
+                    pass
+            await asyncio.sleep(self.nvml_period_s)
+
     async def start(self) -> None:
+        if self.nvml_period_s > 0:
+            self.nvml_task = asyncio.get_running_loop().create_task(
+                self._poll_devices()
+            )
         self.servers.append(
             await asyncio.start_unix_server(
                 self._client, path=_socket_path(self.socket)
@@ -454,11 +521,19 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Where to write anomalies and the shutdown summary",
     )
+    parser.add_argument(
+        "--nvml-period",
+        type=float,
+        default=1.0,
+        help="NVML poll period in s (0 disables)",
+    )
     parser.add_argument("--ready-file", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.dir is not None:
         args.dir.mkdir(parents=True, exist_ok=True)
-    asyncio.run(Agent(args.socket, args.http, args.dir).run(args.ready_file))
+    asyncio.run(
+        Agent(args.socket, args.http, args.dir, args.nvml_period).run(args.ready_file)
+    )
     return 0
 
 

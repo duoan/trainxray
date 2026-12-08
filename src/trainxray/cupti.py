@@ -300,6 +300,8 @@ def capture(
     agent_http: str | None = None,
     auto_steps: bool = False,
     static_provenance: bool = True,
+    device_metrics: bool = True,
+    device_period_ms: int = 100,
 ) -> int:
     """Run one process with environment-only injection and validate its capture."""
     if operators and provenance:
@@ -421,6 +423,7 @@ def capture(
         "agent": agent_info or None,
         "auto_steps": auto_steps,
         "static_provenance": static_provenance,
+        "device_metrics_period_ms": device_period_ms if device_metrics else None,
         "launcher": launcher,
         "provenance_schema_version": 2 if provenance else None,
         "execution_mode": "eager diagnostic" if operators else "workload default",
@@ -433,6 +436,14 @@ def capture(
     started = time.perf_counter()
     process: subprocess.Popen[bytes] | None = None
     sampler = None
+    device_sampler = None
+    if device_metrics:
+        from trainxray.device_metrics import DeviceSampler, probe_hardware_profiling
+
+        manifest["hardware_profiling"] = probe_hardware_profiling()
+        device_sampler = DeviceSampler(output, device_period_ms / 1000).start()
+        if device_sampler.error:
+            manifest["device_metrics_error"] = device_sampler.error
     live_publisher = None
     cancelled: int | None = None
     cancel_started = 0.0
@@ -529,6 +540,8 @@ def capture(
                 pass
         if sampler is not None:
             sampler.stop()
+        if device_sampler is not None:
+            device_sampler.stop()
         if live_publisher is not None:
             try:
                 live_publisher.close()
@@ -685,6 +698,13 @@ def main() -> None:
         "(compile-cache compatible; on by default, compile-time cost only)",
     )
     run.add_argument(
+        "--no-device-metrics",
+        dest="device_metrics",
+        action="store_false",
+        help="Do not poll NVML (clocks, power, temperature, utilization, throttle reasons)",
+    )
+    run.add_argument("--device-period-ms", type=int, default=100)
+    run.add_argument(
         "--agent",
         default=None,
         metavar="auto|SOCKET",
@@ -777,6 +797,8 @@ def main() -> None:
                     agent_http=args.agent_http,
                     auto_steps=args.auto_steps,
                     static_provenance=args.static_provenance,
+                    device_metrics=args.device_metrics,
+                    device_period_ms=args.device_period_ms,
                 )
             )
         elif args.action == "publish":

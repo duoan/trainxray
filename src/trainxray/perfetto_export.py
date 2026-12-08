@@ -423,6 +423,7 @@ def _display_name(event: dict[str, Any]) -> str:
 def build_perfetto_bytes(
     trace_events: list[dict[str, Any]],
     summary: dict[str, Any] | None = None,
+    device_rows: list[dict[str, Any]] | None = None,
 ) -> bytes:
     """Serialize Chrome trace events + summary into Perfetto binary protobuf bytes."""
     summary = summary or {}
@@ -675,6 +676,66 @@ def build_perfetto_bytes(
                 idx += 1
             scheduled.append((t, 1, 0, "counter", (counter_uuid, max(0, active))))
 
+    # NVML device metrics (RFC P5): top-level integer counter tracks per device.
+    device_series = (
+        ("sm_clock_mhz", "SM clock", "MHz"),
+        ("power_w", "Power", "W"),
+        ("util_gpu", "Utilization", "%"),
+        ("temp_c", "Temperature", "C"),
+    )
+    devices = sorted({row["device"] for row in device_rows or []})
+    for dev in devices:
+        uuids = {}
+        for key, label, unit in device_series:
+            uuids[key] = next_uuid
+            next_uuid += 1
+            cdesc = _f_varint(3, _UNIT_COUNT) + _f_str(6, unit)
+            td = (
+                _f_varint(1, uuids[key])
+                + _f_str(2, f"GPU {dev} · {label} ({unit}) [NVML]")
+                + _f_bytes(8, cdesc)
+            )
+            track_descriptors.append(_wrap_packet(_f_bytes(60, td)))
+        slow_uuid = next_uuid
+        next_uuid += 1
+        track_descriptors.append(
+            _wrap_packet(
+                _f_bytes(
+                    60,
+                    _f_varint(1, slow_uuid)
+                    + _f_str(2, f"GPU {dev} · clock slowdown reasons [NVML]"),
+                )
+            )
+        )
+        open_reason = None
+        last_ns = 0
+        for row in device_rows or []:
+            if row["device"] != dev:
+                continue
+            t = int(row["timestamp_ns"])
+            last_ns = t
+            for key, _label, _unit in device_series:
+                value = row.get(key)
+                if value is not None:
+                    scheduled.append(
+                        (t, 1, 0, "counter", (uuids[key], int(round(value))))
+                    )
+            from trainxray.device_metrics import SLOWDOWN_REASONS
+
+            reasons = ",".join(
+                sorted(SLOWDOWN_REASONS & set(row.get("clock_reasons") or []))
+            )
+            if reasons != (open_reason or ""):
+                if open_reason:
+                    scheduled.append((t, 0, 0, "end", slow_uuid))
+                if reasons:
+                    scheduled.append(
+                        (t, 2, 0, "begin", (slow_uuid, "device", reasons, {}, (), ()))
+                    )
+                open_reason = reasons or None
+        if open_reason:
+            scheduled.append((last_ns + 1, 0, 0, "end", slow_uuid))
+
     scheduled.sort(key=lambda item: (item[0], item[1], item[2]))
 
     intern = _InternTable()
@@ -785,7 +846,11 @@ def write_perfetto_trace(
         for ev in trace_events
     ]
     expand_operator_references(expanded)
-    proto_bytes = build_perfetto_bytes(expanded, summary)
+    from trainxray.device_metrics import load_device_metrics
+
+    proto_bytes = build_perfetto_bytes(
+        expanded, summary, load_device_metrics(capture_dir)
+    )
     output_path = capture_dir / "trace.pftrace.gz"
     output_path.write_bytes(gzip.compress(proto_bytes, compresslevel=6, mtime=0))
     return output_path

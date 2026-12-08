@@ -599,8 +599,41 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
         report["complete"] = bool(
             report["requested"] and present and not report["health_issues"]
         )
+    from trainxray.device_metrics import (
+        device_condition,
+        load_device_metrics,
+        summarize_device_metrics,
+    )
     from trainxray.launch_profile import export_launch_profile
 
+    device_rows = load_device_metrics(capture_dir)
+    if device_rows or manifest.get("hardware_profiling"):
+        period = (manifest.get("device_metrics_period_ms") or 100) / 1000
+        summary["device"] = {
+            **summarize_device_metrics(device_rows, period),
+            "hardware_profiling": manifest.get("hardware_profiling"),
+            "error": manifest.get("device_metrics_error"),
+        }
+    if device_rows:
+        # Explain detector findings by device state at the time.
+        windows = summary.get("kernel_windows") or {}
+        width = windows.get("window_ns")
+        origin = windows.get("origin_ns")
+        if width:
+            for row in windows.get("window_ranking", []):
+                start = row.get("start_ns")
+                if start is None and origin is not None:
+                    start = origin + row["window"] * width
+                if start is not None:
+                    row["device_condition"] = device_condition(
+                        device_rows, start, start + width
+                    )
+        for episode in (summary.get("distributed") or {}).get("episodes", []):
+            span = episode.get("span_ns")
+            if span:
+                episode["device_condition"] = device_condition(
+                    device_rows, span[0], span[1]
+                )
     launch_data: dict[str, Any] = {}
     summary["launch_stacks"] = export_launch_profile(
         capture_dir, events, bool(manifest.get("launch_stacks", False)), launch_data

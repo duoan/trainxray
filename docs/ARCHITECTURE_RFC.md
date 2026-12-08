@@ -337,6 +337,21 @@ flowchart TD
 #### 验收
 - 有权限的 RTX 5070 Ti 上采到非零 stall 分布与 SM/HBM 曲线，占空比模式稳态额外开销 `≤ 1%`；有 DCGM 运行与无权限两种环境均能优雅降级并准确报告。
 
+#### 进展：P5 第一部分（2026-12-07）
+- **设计 1 已完成**：非破坏性探测。读取 `/proc/driver/nvidia/params` 的 `RmProfilingAdminOnly`，检查 uid / `CAP_SYS_ADMIN`，扫描 DCGM 进程（`nv-hostengine` / `dcgm-exporter`），给出 PC / PM sampling 是否可用及具体阻塞原因。本机结果：`RmProfilingAdminOnly=1`、非 admin、无 DCGM，两者均不可用。
+- **设计 4 的无权限版本**：本机是 GeForce，DCGM profiling 指标不可用，因此改用 NVML（ctypes，无新依赖）。采样在 capture 父进程中进行，不进入训练进程，单次采样 0.02 ms。
+  - 采集项：utilization、SM / 显存时钟、功耗、温度、显存占用、clock-event（throttle）原因。
+  - 输出：`device-metrics.jsonl`、Perfetto counter 轨与降频原因轨、`summary.json["device"]`（各原因累计秒数、繁忙时降频比例、降频 episode）。
+  - agent 增加 `--nvml-period`，导出 Prometheus gauge。
+- **开销**：采样默认开启，稳态开销不变（n=5：flight compiled +0.84%、eager +1.13%；CUPTI +0.90% / +1.21%）。
+- **与检测器联动**：kernel 窗口排名与分布式 episode 都附带 `device_condition`（是否降频、原因占比、时钟、功耗），明确为状态而非因果。
+  - 实测：同卡 GEMM 烧机时，被标记窗口 100% 处于 `sw_power_cap`（300 W）；SM spin 争用时，被标记窗口无任何降频原因。两类情况能区分开。
+  - 持续 GEMM 负载下复现了功耗墙：SM 时钟从繁忙中位数 2617 MHz 降到最低 1770 MHz。
+- **未完成**：
+  - 设计 2 / 3（PC / PM sampling）：本机无计数器权限，无法运行和验证，暂不提交未经验证的原生代码。
+  - 设计 4 的 DCGM 版本（数据中心卡上的 SM active / tensor active / NVLink）。
+  - 设计 5（Nsight Perf SDK）。
+
 ---
 
 ### P6：eBPF 增强后端（集成而非自研）
