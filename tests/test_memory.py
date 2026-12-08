@@ -108,7 +108,8 @@ def test_gpu_oom_snapshot(tmp_path):
         pytest.skip("CUDA unavailable")
     script = tmp_path / "oom.py"
     script.write_text(
-        "import torch\nkeep = []\ntry:\n    for _ in range(256):\n"
+        "import torch\ntorch.ones(1024, device='cuda').sum().item()  # some GPU activity\n"
+        "keep = []\ntry:\n    for _ in range(256):\n"
         "        keep.append(torch.empty(1 << 30, dtype=torch.uint8, device='cuda'))\n"
         "except torch.OutOfMemoryError:\n    pass\nkeep.clear()\n"
     )
