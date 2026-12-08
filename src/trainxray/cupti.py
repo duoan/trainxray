@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from trainxray.tracking import ProfileMetricsOptions
 
 SOURCE = Path(__file__).with_name("cupti_native") / "collector.cpp"
+PYSTACK_SOURCE = SOURCE.with_name("pystack.hpp")
+TORCHSEQ_SOURCE = SOURCE.with_name("torchseq.cpp")
 
 
 def _default_cache_dir() -> Path:
@@ -77,13 +79,97 @@ def discover_sdk(requested: Path | None = None) -> tuple[Path, Path]:
     )
 
 
+def build_torchseq() -> tuple[Path | None, str]:
+    """Build the optional libtorch helper for eager backward -> forward joins.
+
+    Compiled against the PyTorch installed in this interpreter and linked to its
+    libtorch_cpu/libc10. Returns (library, "") or (None, reason); failure only
+    disables the backward join, never the capture.
+    """
+    import importlib.util
+
+    spec = importlib.util.find_spec("torch")
+    if spec is None or not spec.origin:
+        return None, "PyTorch is not installed in the capturing interpreter"
+    root = Path(spec.origin).parent
+    include, libdir = root / "include", root / "lib"
+    version_file = root / "version.py"
+    if not (include / "torch" / "csrc" / "autograd" / "function.h").is_file():
+        return None, "PyTorch C++ headers are not installed"
+    compiler = shutil.which("g++")
+    if compiler is None:
+        return None, "g++ is required to build the torchseq helper"
+    version = ""
+    for line in version_file.read_text(encoding="utf-8").splitlines():
+        if line.startswith("__version__"):
+            version = line.split("=", 1)[1].strip().strip("'\"")
+    digest = hashlib.sha256(
+        TORCHSEQ_SOURCE.read_bytes() + str(root).encode() + version.encode()
+    ).hexdigest()[:16]
+    build_dir = _build_dir()
+    build_dir.mkdir(parents=True, exist_ok=True)
+    destination = build_dir / f"libtrainxray_torchseq-{digest}.so"
+    failure = build_dir / f"libtrainxray_torchseq-{digest}.failed"
+    if destination.exists():
+        return destination.resolve(), ""
+    if failure.exists():
+        return None, failure.read_text(encoding="utf-8")
+    import torch  # only on a cache miss: the C++ ABI flag is not in version.py
+
+    abi = int(torch.compiled_with_cxx11_abi())
+    temporary = destination.with_suffix(f".{os.getpid()}.tmp.so")
+    try:
+        completed = subprocess.run(
+            [
+                compiler,
+                "-std=c++20",
+                "-O2",
+                "-shared",
+                "-fPIC",
+                f"-D_GLIBCXX_USE_CXX11_ABI={abi}",
+                f'-DTRAINXRAY_TORCH_VERSION="{version}"',
+                str(TORCHSEQ_SOURCE),
+                "-I",
+                str(include),
+                "-I",
+                str(include / "torch" / "csrc" / "api" / "include"),
+                "-L",
+                str(libdir),
+                "-ltorch_cpu",
+                "-lc10",
+                f"-Wl,-rpath,{libdir}",
+                "-o",
+                str(temporary),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode != 0:
+            reason = "torchseq helper build failed: " + completed.stderr[-500:]
+            failure.write_text(reason, encoding="utf-8")
+            return None, reason
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return destination.resolve(), ""
+
+
 def build_collector(sdk: Path | None = None) -> Path:
     include, library = discover_sdk(sdk)
     compiler = shutil.which("g++")
     if compiler is None:
         raise RuntimeError("g++ is required to build the CUPTI injection library.")
+    python_include = Path(sysconfig.get_paths()["include"])
+    python_flags = (
+        ["-DTRAINXRAY_PYSTACK", "-I", str(python_include)]
+        if (python_include / "Python.h").is_file()
+        else []
+    )
     digest = hashlib.sha256(
         SOURCE.read_bytes()
+        + PYSTACK_SOURCE.read_bytes()
+        + " ".join(python_flags).encode()
+        + sys.version.encode()
         + (include / "cupti_version.h").read_bytes()
         + str(library).encode()
         + str(library.stat().st_mtime_ns).encode()
@@ -103,10 +189,12 @@ def build_collector(sdk: Path | None = None) -> Path:
                     "-fPIC",
                     "-pthread",
                     str(SOURCE),
+                    *python_flags,
                     "-I",
                     str(include),
                     str(library),
                     f"-Wl,-rpath,{library.parent}",
+                    "-ldl",
                     "-o",
                     str(temporary),
                 ],
@@ -136,6 +224,8 @@ def capture(
     max_dumps: int = 5,
     baseline_step: int = 10,
     live_flush_s: float = 10.0,
+    launch_stacks: bool = False,
+    launch_sample: int = 1,
 ) -> int:
     """Run one process with environment-only injection and validate its capture."""
     if operators and provenance:
@@ -159,12 +249,19 @@ def capture(
         raise ValueError("ring-events must be between 1000 and 2000000.")
     if not 0 <= max_dumps <= 100:
         raise ValueError("max-dumps must be between 0 and 100.")
+    if not 1 <= launch_sample <= 1_000_000:
+        raise ValueError("launch-sample must be between 1 and 1000000.")
+    if launch_stacks and mode == "flight":
+        raise ValueError(
+            "--launch-stacks needs full kernel records; it is not yet supported with --flight."
+        )
     output = output.resolve()
     if output.exists():
         raise FileExistsError(f"Capture output already exists: {output}")
     if os.environ.get("CUDA_INJECTION64_PATH"):
         raise ValueError("Unset CUDA_INJECTION64_PATH before starting a new collector.")
     library = build_collector(sdk)
+    torchseq, torchseq_reason = build_torchseq() if launch_stacks else (None, "")
     output.mkdir(parents=True, exist_ok=False)
     env = {
         **os.environ,
@@ -177,7 +274,11 @@ def capture(
         "TRAINXRAY_OPERATORS": "1" if operators else "0",
         "TRAINXRAY_PROVENANCE": "1" if provenance else "0",
         "TRAINXRAY_MODE": mode,
+        "TRAINXRAY_LAUNCH_STACKS": "1" if launch_stacks else "0",
+        "TRAINXRAY_LAUNCH_SAMPLE": str(launch_sample),
     }
+    if torchseq is not None:
+        env["TRAINXRAY_TORCHSEQ_LIB"] = str(torchseq)
     if mode == "flight":
         env["TRAINXRAY_RING_EVENTS"] = str(ring_events)
         env["TRAINXRAY_MAX_DUMPS"] = str(max_dumps)
@@ -206,6 +307,9 @@ def capture(
         "layers": layers,
         "operators": operators,
         "provenance": provenance,
+        "launch_stacks": launch_stacks,
+        "launch_sample": launch_sample if launch_stacks else None,
+        "torchseq_build_issue": torchseq_reason or None,
         "provenance_schema_version": 2 if provenance else None,
         "execution_mode": "eager diagnostic" if operators else "workload default",
         "cpu_rate_hz": cpu_rate if layers else None,
@@ -415,6 +519,17 @@ def main() -> None:
         default="full",
         help="Use bounded online aggregation + anomaly-triggered flight recorder",
     )
+    run.add_argument(
+        "--launch-stacks",
+        action="store_true",
+        help="Record the launching Python stack of every kernel (CPU code line -> GPU time profile)",
+    )
+    run.add_argument(
+        "--launch-sample",
+        type=int,
+        default=1,
+        help="With --launch-stacks, walk the stack on every Nth top-level launch (default: 1)",
+    )
     run.add_argument("--ring-events", type=int, default=100_000)
     run.add_argument("--max-dumps", type=int, default=5)
     run.add_argument("--baseline-step", type=int, default=10)
@@ -462,6 +577,8 @@ def main() -> None:
                     ring_events=args.ring_events,
                     max_dumps=args.max_dumps,
                     baseline_step=args.baseline_step,
+                    launch_stacks=args.launch_stacks,
+                    launch_sample=args.launch_sample,
                 )
             )
         elif args.action == "publish":

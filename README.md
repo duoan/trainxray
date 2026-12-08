@@ -32,7 +32,12 @@ trainxray capture --operators -- python train.py
 
 # Compiled FX/Inductor source provenance
 trainxray capture --provenance -- python train.py
+
+# Python code line -> GPU kernel time profile (eager and torch.compile/CUDA Graphs)
+trainxray capture --launch-stacks -- python train.py
 ```
+
+`--launch-stacks` records the launching thread's Python stack inside the CUPTI launch callback (in-process, no root, no GIL). CUDA Graph kernels inherit the stack from graph capture, so the steady-state cost of a replayed step is close to zero. It writes `gpu_launch.folded` (flamegraph.pl / speedscope), `gpu_launch.pb.gz` (pprof; works with Pyroscope, Parca and `go tool pprof`), and `summary.json["launch_stacks"]`, which reports coverage per join source and the top user lines / Inductor call sites. Eager backward kernels are joined to the forward line that created their autograd node (`[backward] file:line`) through a small helper built against the installed PyTorch. Measured overhead is indistinguishable from plain CUPTI capture (RTX 5070 Ti: compiled +0.83%, eager +1.19%; see `benchmarks/overhead.py`). Current limitation: CPython 3.10 only.
 
 The CLI can also be invoked via `python -m trainxray` or `python -m trainxray.cupti`. When running inside a `uv` project, wrap the outer CLI (`uv run trainxray capture ... -- python train.py`) rather than placing `uv run` after `--`, because `CUDA_INJECTION64_PATH` injects into the immediate target PID and skips launcher children.
 

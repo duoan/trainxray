@@ -11,6 +11,7 @@ under ``trainxray capture``, it automatically adapts to ``--layers``,
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -214,6 +215,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log-every", type=int, default=5)
     parser.add_argument("--device", default=None)
+    parser.add_argument(
+        "--timing-json",
+        type=Path,
+        default=None,
+        help="Write steady-state ms/step (after --warmup-steps) and peak RSS to this file.",
+    )
+    parser.add_argument("--warmup-steps", type=int, default=5)
     return parser.parse_args()
 
 
@@ -281,7 +289,13 @@ def main() -> None:
         TrainingTimeline(device) as timeline,
         OperatorCapture(loss_module, device) as operator_capture,
     ):
+        window_t0 = None
         for step in range(args.steps):
+            if args.timing_json is not None and step == args.warmup_steps:
+                # Device sync only at the window edges, never inside it.
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                window_t0 = time.perf_counter()
             step_t0 = time.perf_counter()
             timeline.begin_step(step)
 
@@ -331,6 +345,22 @@ def main() -> None:
 
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+    if args.timing_json is not None:
+        import resource
+
+        measured = args.steps - args.warmup_steps
+        elapsed = time.perf_counter() - window_t0 if window_t0 is not None else None
+        args.timing_json.write_text(
+            json.dumps(
+                {
+                    "measured_steps": measured,
+                    "ms_per_step": elapsed * 1000.0 / measured if elapsed else None,
+                    "peak_rss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                    / 1024.0,
+                    "mode": exec_mode,
+                }
+            )
+        )
 
 
 if __name__ == "__main__":

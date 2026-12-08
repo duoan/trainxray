@@ -537,9 +537,14 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
         report["complete"] = bool(
             report["requested"] and present and not report["health_issues"]
         )
+    from trainxray.launch_profile import export_launch_profile
+
+    summary["launch_stacks"] = export_launch_profile(
+        capture_dir, events, bool(manifest.get("launch_stacks", False))
+    )
     summary["analysis_complete"] = all(
         not summary[key]["requested"] or summary[key]["complete"]
-        for key in ("attribution", "compiler_provenance")
+        for key in ("attribution", "compiler_provenance", "launch_stacks")
     )
     if manifest.get("provenance") and summary["attribution"]["health_issues"]:
         summary["analysis_complete"] = False

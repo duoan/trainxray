@@ -1,4 +1,6 @@
 // External CUDA injection collector, built against the CUDA 13 CUPTI SDK.
+// pystack.hpp must come first: it may include Python.h, which sets feature macros.
+#include "pystack.hpp"
 // Buffer callbacks only transfer ownership of preallocated storage. In particular,
 // neither callback calls CUPTI, allocates, parses records, or performs disk I/O.
 #include <cupti.h>
@@ -22,6 +24,22 @@
 
 namespace {
 thread_local std::vector<uint64_t> external_stack;
+// Launch-stack state for the calling thread. Runtime launches nest a driver
+// launch; the nested call reuses the outer stack instead of walking again.
+thread_local int launch_depth = 0;
+thread_local uint32_t launch_stack = 0;
+thread_local uint32_t launch_counter = 0;
+// True while the outermost active launch is a graph launch: nodes CREATED then
+// belong to lazy instantiation/upload, not to stream capture of model code.
+thread_local bool launch_is_graph = false;
+// Autograd sequence joins (eager backward -> forward stack), see torchseq.cpp.
+thread_local uint64_t fwd_last_seq = 0, fwd_thread_id = 0;
+thread_local bool bwd_valid = false;
+thread_local uint64_t bwd_seq = 0, bwd_thread = 0;
+thread_local std::unordered_map<uint64_t, uint32_t> launch_stack_cache;
+// Stack id 1 is the explicit "launched from a thread without Python frames" bucket.
+constexpr uint32_t kNoPythonStack = 1;
+constexpr size_t kMaxPendingLaunches = size_t(4) << 20;
 struct Buffer { uint8_t* data = nullptr; size_t valid = 0; };
 struct RingEvent {
   uint8_t kind_idx = 0;
@@ -45,12 +63,61 @@ struct DeviceAgg {
   bool has_tail = false;
   std::vector<std::pair<uint64_t, uint64_t>> batch_intervals;
 };
+// Lazily dlopen()ed libtorch helper (torchseq.cpp). Loading is retried until
+// libtorch_cpu is present in the process, then succeeds or fails once.
+struct TorchSeq {
+  std::mutex mutex;
+  std::atomic<int> state{0};  // 0 pending, 1 ready, 2 failed
+  std::string path, reason = "not loaded";
+  uint64_t (*peek)() = nullptr;
+  uint64_t (*thread_id)() = nullptr;
+  int (*current_node)(uint64_t*, uint64_t*) = nullptr;
+  bool ready() {
+    int current = state.load(std::memory_order_acquire);
+    if (current) return current == 1;
+    std::lock_guard<std::mutex> lock(mutex);
+    current = state.load(std::memory_order_relaxed);
+    if (current) return current == 1;
+    if (path.empty()) { reason = "torchseq helper unavailable"; state.store(2); return false; }
+    if (!dlopen("libtorch_cpu.so", RTLD_LAZY | RTLD_NOLOAD)) { reason = "libtorch_cpu not loaded yet"; return false; }
+    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) { const char* e = dlerror(); reason = e ? e : "dlopen failed"; state.store(2); return false; }
+    peek = reinterpret_cast<uint64_t (*)()>(dlsym(handle, "trainxray_torchseq_peek"));
+    thread_id = reinterpret_cast<uint64_t (*)()>(dlsym(handle, "trainxray_torchseq_thread_id"));
+    current_node = reinterpret_cast<int (*)(uint64_t*, uint64_t*)>(dlsym(handle, "trainxray_torchseq_current_node"));
+    if (!peek || !thread_id || !current_node) { reason = "torchseq symbols missing"; state.store(2); return false; }
+    reason = "";
+    state.store(1, std::memory_order_release);
+    return true;
+  }
+};
+struct FwdSeq { uint64_t seq; uint32_t thread, stack; };
+struct BwdSeq { uint32_t correlation, thread; uint64_t seq; };
+
 struct Collector {
   pid_t pid = getpid();
   std::string directory, error;
   size_t buffer_size = 0;
   unsigned flush_ms = 100;
   bool layers = false, provenance = false, graph_subscribed = false, flight_mode = false;
+  bool launch_stacks = false;
+  uint32_t launch_sample = 1;
+  trainxray_pystack::Api py;
+  std::mutex stack_mutex;
+  std::unordered_map<uint64_t, uint32_t> stack_ids;
+  uint32_t next_stack_id = kNoPythonStack + 1;
+  std::vector<uint64_t> pending_launches;  // (correlation << 32) | stack_id
+  std::string pending_stack_defs;          // JSONL definitions, written by the worker
+  FILE* launches_out = nullptr;
+  TorchSeq torchseq;
+  std::vector<FwdSeq> pending_fwd;
+  std::vector<BwdSeq> pending_bwd;
+  FILE* fwd_out = nullptr;
+  FILE* bwd_out = nullptr;
+  std::atomic<uint64_t> fwd_records{0}, bwd_records{0}, bwd_no_node{0};
+  FILE* stacks_out = nullptr;
+  std::atomic<uint64_t> launch_calls{0}, launch_walks{0}, launch_no_python{0},
+    launch_sampled_out{0}, launch_dropped{0}, graph_node_stacks{0};
   size_t ring_capacity = 100000, marker_ring_capacity = 50000, max_dumps = 5;
   CUpti_SubscriberHandle graph_subscriber{};
   FILE* graph_nodes = nullptr;
@@ -110,16 +177,34 @@ struct Collector {
     if (!output) { fail("cannot open status output"); return; }
     std::string message;
     { std::lock_guard<std::mutex> lock(error_mutex); message = error; }
+    std::string torchseq_reason;
+    { std::lock_guard<std::mutex> lock(torchseq.mutex); torchseq_reason = launch_stacks ? torchseq.reason : ""; }
+    uint32_t unique_stacks = 0;
+    { std::lock_guard<std::mutex> lock(stack_mutex); unique_stacks = next_stack_id - kNoPythonStack - 1; }
     std::fprintf(output,
       "{\"initialized\":%s,\"cupti_version\":%u,\"records_written\":%llu,"
       "\"dropped_records\":%llu,\"buffer_starvation\":%llu,\"parse_errors\":%llu,"
       "\"error\":%s,\"finished\":%s,\"pid\":%d,\"counts\":{"
-      "\"kernel\":%llu,\"memcpy\":%llu,\"memset\":%llu,\"driver\":%llu,\"synchronization\":%llu,\"runtime\":%llu}}\n",
+      "\"kernel\":%llu,\"memcpy\":%llu,\"memset\":%llu,\"driver\":%llu,\"synchronization\":%llu,\"runtime\":%llu},"
+      "\"launch_stacks\":{\"requested\":%s,\"active\":%s,\"reason\":%s,\"sample_every\":%u,"
+      "\"launches\":%llu,\"stack_walks\":%llu,\"no_python_frames\":%llu,\"sampled_out\":%llu,"
+      "\"dropped\":%llu,\"unique_stacks\":%u,\"graph_node_stacks\":%llu,"
+      "\"autograd\":{\"active\":%s,\"reason\":%s,\"forward_records\":%llu,"
+      "\"backward_records\":%llu,\"backward_without_node\":%llu}}}\n",
       initialized ? "true" : "false", version, (unsigned long long)records,
       (unsigned long long)dropped.load(), (unsigned long long)starvation.load(),
       (unsigned long long)parse_errors.load(), quote(message.c_str()).c_str(), finished ? "true" : "false", pid,
       (unsigned long long)counts[0], (unsigned long long)counts[1], (unsigned long long)counts[2],
-      (unsigned long long)counts[3], (unsigned long long)counts[4], (unsigned long long)counts[5]);
+      (unsigned long long)counts[3], (unsigned long long)counts[4], (unsigned long long)counts[5],
+      launch_stacks ? "true" : "false", launch_stacks && py.ok ? "true" : "false",
+      quote(launch_stacks ? py.reason.c_str() : "").c_str(), launch_sample,
+      (unsigned long long)launch_calls.load(), (unsigned long long)launch_walks.load(),
+      (unsigned long long)launch_no_python.load(), (unsigned long long)launch_sampled_out.load(),
+      (unsigned long long)launch_dropped.load(), unique_stacks,
+      (unsigned long long)graph_node_stacks.load(),
+      torchseq.state.load() == 1 ? "true" : "false", quote(torchseq_reason.c_str()).c_str(),
+      (unsigned long long)fwd_records.load(), (unsigned long long)bwd_records.load(),
+      (unsigned long long)bwd_no_node.load());
     bool bad = std::ferror(output);
     if (std::fclose(output) != 0) bad = true;
     if (bad || std::rename(temporary.c_str(), path.c_str()) != 0) fail("cannot write status output");
@@ -345,6 +430,82 @@ struct Collector {
     }
     if (std::fwrite(line.data(), 1, line.size(), markers) != line.size()) fail("cannot write markers output");
   }
+  // Called on the launching thread. Fast path: walk raw frames, hash, hit the
+  // thread-local cache. Slow path (new stack): resolve names/lines under a lock.
+  uint32_t capture_stack() {
+    trainxray_pystack::RawFrame frames[trainxray_pystack::kMaxFrames];
+    int n = py.walk(frames);
+    ++launch_walks;
+    if (n == 0) { ++launch_no_python; return kNoPythonStack; }
+    uint64_t hash = trainxray_pystack::hash_frames(frames, n);
+    auto cached = launch_stack_cache.find(hash);
+    if (cached != launch_stack_cache.end()) return cached->second;
+    uint32_t id = 0;
+    {
+      std::lock_guard<std::mutex> lock(stack_mutex);
+      auto known = stack_ids.find(hash);
+      if (known != stack_ids.end()) id = known->second;
+      else {
+        id = next_stack_id++;
+        stack_ids.emplace(hash, id);
+        std::string line = "{\"kind\":\"stack\",\"stack_id\":" + std::to_string(id) + ",\"frames\":[";
+        for (int i = 0; i < n; ++i) {
+          trainxray_pystack::Frame f = py.resolve(frames[i]);
+          if (i) line += ',';
+          line += "[" + quote(f.filename.c_str()) + "," + quote(f.name.c_str()) + "," + std::to_string(f.line) + "]";
+        }
+        line += "]}\n";
+        pending_stack_defs += line;
+      }
+    }
+    launch_stack_cache.emplace(hash, id);
+    return id;
+  }
+  void record_launch(uint32_t correlation, uint32_t stack_id) {
+    std::lock_guard<std::mutex> lock(stack_mutex);
+    if (pending_launches.size() >= kMaxPendingLaunches) { ++launch_dropped; return; }
+    pending_launches.push_back((static_cast<uint64_t>(correlation) << 32) | stack_id);
+  }
+  void record_fwd(uint64_t thread, uint64_t seq, uint32_t stack) {
+    std::lock_guard<std::mutex> lock(stack_mutex);
+    if (pending_fwd.size() >= kMaxPendingLaunches) { ++launch_dropped; return; }
+    pending_fwd.push_back({seq, static_cast<uint32_t>(thread), stack});
+    ++fwd_records;
+  }
+  void record_bwd(uint32_t correlation, uint64_t thread, uint64_t seq) {
+    std::lock_guard<std::mutex> lock(stack_mutex);
+    if (pending_bwd.size() >= kMaxPendingLaunches) { ++launch_dropped; return; }
+    pending_bwd.push_back({correlation, static_cast<uint32_t>(thread), seq});
+    ++bwd_records;
+  }
+  void define_graph_node(const std::string& line) {
+    std::lock_guard<std::mutex> lock(stack_mutex);
+    pending_stack_defs += line;
+  }
+  void drain_launch_stacks() {
+    if (!launch_stacks) return;
+    std::vector<uint64_t> launches;
+    std::vector<FwdSeq> fwd;
+    std::vector<BwdSeq> bwd;
+    std::string defs;
+    {
+      std::lock_guard<std::mutex> lock(stack_mutex);
+      launches.swap(pending_launches);
+      fwd.swap(pending_fwd);
+      bwd.swap(pending_bwd);
+      defs.swap(pending_stack_defs);
+    }
+    if (fwd_out && !fwd.empty() && std::fwrite(fwd.data(), sizeof(FwdSeq), fwd.size(), fwd_out) != fwd.size())
+      fail("cannot write forward sequence records");
+    if (bwd_out && !bwd.empty() && std::fwrite(bwd.data(), sizeof(BwdSeq), bwd.size(), bwd_out) != bwd.size())
+      fail("cannot write backward sequence records");
+    // Definitions first, so a reader never sees a launch before its stack.
+    if (stacks_out && !defs.empty() &&
+        std::fwrite(defs.data(), 1, defs.size(), stacks_out) != defs.size()) fail("cannot write stack definitions");
+    if (launches_out && !launches.empty() &&
+        std::fwrite(launches.data(), sizeof(uint64_t), launches.size(), launches_out) != launches.size())
+      fail("cannot write launch stacks");
+  }
   void calibrate_clock() {
     // Bracket CUPTI's host clock with wall time. This never synchronizes CUDA.
     // The midpoint and half-width express the clock mapping and its uncertainty.
@@ -518,6 +679,7 @@ struct Collector {
       }
       if (have) parse(index);
       if (flight_mode) process_pending_dumps();
+      drain_launch_stacks();
       if (std::chrono::steady_clock::now() >= next_clock) {
         calibrate_clock(); next_clock = std::chrono::steady_clock::now() + std::chrono::seconds(1);
       }
@@ -525,6 +687,8 @@ struct Collector {
         if (std::fflush(markers) != 0) fail("cannot flush markers output");
         if (std::fflush(events) != 0) fail("cannot flush events output");
         if (triggers && std::fflush(triggers) != 0) fail("cannot flush trigger output");
+        if (stacks_out && std::fflush(stacks_out) != 0) fail("cannot flush stack definitions");
+        if (launches_out && std::fflush(launches_out) != 0) fail("cannot flush launch stacks");
         if (flight_mode) write_aggregate(false);
         status(false); next_status = std::chrono::steady_clock::now() + std::chrono::milliseconds(flush_ms);
       }
@@ -534,6 +698,15 @@ struct Collector {
     if (check(cuptiActivityGetNumDroppedRecords(nullptr, 0, &lost), "query final dropped records")) dropped += lost;
     calibrate_clock();
     if (flight_mode) write_aggregate(true);
+    drain_launch_stacks();
+    if (stacks_out && std::fclose(stacks_out) != 0) fail("cannot close stack definitions");
+    stacks_out = nullptr;
+    if (launches_out && std::fclose(launches_out) != 0) fail("cannot close launch stacks");
+    launches_out = nullptr;
+    if (fwd_out && std::fclose(fwd_out) != 0) fail("cannot close forward sequence records");
+    fwd_out = nullptr;
+    if (bwd_out && std::fclose(bwd_out) != 0) fail("cannot close backward sequence records");
+    bwd_out = nullptr;
     if (std::fclose(markers) != 0) fail("cannot close markers output");
     markers = nullptr;
     if (std::fclose(events) != 0) fail("cannot close events output");
@@ -574,12 +747,61 @@ struct Collector {
 };
 Collector* collector = nullptr;
 
+// Launch callbacks (RUNTIME/DRIVER launch cbids only). ENTER runs on the
+// launching thread before the launch; record its Python stack by correlation ID.
+bool is_graph_launch(CUpti_CallbackDomain domain, CUpti_CallbackId cbid) {
+  if (domain == CUPTI_CB_DOMAIN_RUNTIME_API)
+    return cbid == CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_v10000 || cbid == CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_ptsz_v10000;
+  return cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch || cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz;
+}
+
+void launch_callback(Collector* c, CUpti_CallbackDomain domain, CUpti_CallbackId cbid, const CUpti_CallbackData* data) {
+  if (data->callbackSite == CUPTI_API_ENTER) {
+    uint32_t id = 0;
+    if (launch_depth > 0) id = launch_stack;
+    else {
+      launch_is_graph = is_graph_launch(domain, cbid);
+      ++c->launch_calls;
+      if (c->launch_sample > 1 && (launch_counter++ % c->launch_sample) != 0) ++c->launch_sampled_out;
+      else id = c->capture_stack();
+      launch_stack = id;
+      bwd_valid = false;
+      if (id == kNoPythonStack) {
+        // Typically the autograd engine's device thread running eager backward.
+        if (c->torchseq.ready() && c->torchseq.current_node(&bwd_seq, &bwd_thread)) bwd_valid = true;
+        else ++c->bwd_no_node;
+      } else if (id && c->torchseq.ready()) {
+        // The forward op created its autograd node (seq = peek() - 1) before
+        // dispatching to the kernel; the first launch after a new node owns it.
+        uint64_t next = c->torchseq.peek();
+        if (next && next != fwd_last_seq) {
+          fwd_last_seq = next;
+          if (!fwd_thread_id) fwd_thread_id = c->torchseq.thread_id();
+          c->record_fwd(fwd_thread_id, next - 1, id);
+        }
+      }
+    }
+    ++launch_depth;
+    if (id) c->record_launch(data->correlationId, id);
+    if (id == kNoPythonStack && bwd_valid) c->record_bwd(data->correlationId, bwd_thread, bwd_seq);
+  } else if (launch_depth > 0 && --launch_depth == 0) {
+    launch_stack = 0;
+    launch_is_graph = false;
+    bwd_valid = false;
+  }
+}
+
 // These opt-in RESOURCE callbacks are distinct from the allocation-free activity
 // buffer callbacks. Retain only exact node/source and clone edges, never order.
-void CUPTIAPI graph_resource(void* userdata, CUpti_CallbackDomain domain,
-                            CUpti_CallbackId cbid, const void* cbdata) {
+void CUPTIAPI on_callback(void* userdata, CUpti_CallbackDomain domain,
+                          CUpti_CallbackId cbid, const void* cbdata) {
   auto* c = static_cast<Collector*>(userdata);
-  if (!c || getpid() != c->pid || domain != CUPTI_CB_DOMAIN_RESOURCE || !cbdata) return;
+  if (!c || getpid() != c->pid || !cbdata) return;
+  if (domain == CUPTI_CB_DOMAIN_RUNTIME_API || domain == CUPTI_CB_DOMAIN_DRIVER_API) {
+    if (c->launch_stacks) launch_callback(c, domain, cbid, static_cast<const CUpti_CallbackData*>(cbdata));
+    return;
+  }
+  if (domain != CUPTI_CB_DOMAIN_RESOURCE) return;
   if (cbid != CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED && cbid != CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED) return;
   const auto* resource = static_cast<const CUpti_ResourceData*>(cbdata);
   const auto* data = static_cast<const CUpti_GraphData*>(resource->resourceDescriptor);
@@ -588,6 +810,25 @@ void CUPTIAPI graph_resource(void* userdata, CUpti_CallbackDomain domain,
   if (!c->check(cuptiGetGraphNodeId(data->node, &node), "get graph node ID")) return;
   if (cbid == CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED &&
       !c->check(cuptiGetGraphNodeId(data->originalNode, &original), "get original graph node ID")) return;
+  if (c->launch_stacks) {
+    // Stream capture records nodes from inside the launch call, so the active
+    // launch stack is the capture-time Python stack; replay reuses it for free.
+    if (cbid == CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED) {
+      c->define_graph_node("{\"kind\":\"graph_clone\",\"graph_node_id\":" + std::to_string(node) +
+        ",\"original_graph_node_id\":" + std::to_string(original) + "}\n");
+    } else {
+      // "captured": created inside a kernel launch, i.e. by stream capture, so
+      // the stack is the model code. Otherwise (explicit node APIs, or lazy
+      // instantiation inside a graph launch) the stack is weaker evidence and
+      // readers prefer a clone edge back to a captured node.
+      bool captured = launch_depth > 0 && !launch_is_graph && launch_stack;
+      uint32_t id = captured ? launch_stack : c->capture_stack();
+      ++c->graph_node_stacks;
+      c->define_graph_node("{\"kind\":\"graph_node\",\"graph_node_id\":" + std::to_string(node) +
+        ",\"stack_id\":" + std::to_string(id) + ",\"captured\":" + (captured ? "true" : "false") + "}\n");
+    }
+  }
+  if (!c->provenance) return;
   const uint64_t external = external_stack.empty() ? 0 : external_stack.back();
   if (cbid == CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED && !external) return;
   std::lock_guard<std::mutex> lock(c->graph_mutex);
@@ -651,6 +892,10 @@ extern "C" int InitializeInjection() {
       c.provenance = provenance && std::strcmp(provenance, "1") == 0;
       const char* mode_env = std::getenv("TRAINXRAY_MODE");
       c.flight_mode = mode_env && std::strcmp(mode_env, "flight") == 0;
+      const char* launch_env = std::getenv("TRAINXRAY_LAUNCH_STACKS");
+      c.launch_stacks = launch_env && std::strcmp(launch_env, "1") == 0;
+      c.launch_sample = static_cast<uint32_t>(env_number("TRAINXRAY_LAUNCH_SAMPLE", 1, 1, 1000000));
+      if (c.launch_stacks) c.py.init();
       if (c.flight_mode) {
         c.ring_capacity = env_number("TRAINXRAY_RING_EVENTS", 100000, 1000, 2000000);
         c.marker_ring_capacity = c.ring_capacity < 50000 ? c.ring_capacity : 50000;
@@ -684,6 +929,17 @@ extern "C" int InitializeInjection() {
           throw std::runtime_error("cannot open triggers output");
         }
       }
+      if (c.launch_stacks && c.py.ok) {
+        c.stacks_out = std::fopen((c.directory + "/stacks-" + std::to_string(c.pid) + ".jsonl").c_str(), "w");
+        c.launches_out = std::fopen((c.directory + "/launches-" + std::to_string(c.pid) + ".bin").c_str(), "wb");
+        c.fwd_out = std::fopen((c.directory + "/fwdseq-" + std::to_string(c.pid) + ".bin").c_str(), "wb");
+        c.bwd_out = std::fopen((c.directory + "/bwdseq-" + std::to_string(c.pid) + ".bin").c_str(), "wb");
+        if (!c.stacks_out || !c.launches_out || !c.fwd_out || !c.bwd_out)
+          throw std::runtime_error("cannot open launch stack output");
+        const char* helper = std::getenv("TRAINXRAY_TORCHSEQ_LIB");
+        c.torchseq.path = helper ? helper : "";
+        c.pending_launches.reserve(size_t(1) << 16);
+      }
       std::atexit(finish_capture);
       if (!c.check(cuptiGetVersion(&c.version), "get version")) { result = 0; c.status(false); return; }
       uint8_t per_thread = 0; size_t attribute_size = sizeof per_thread; // Global buffers avoid one held buffer per application thread.
@@ -711,11 +967,27 @@ extern "C" int InitializeInjection() {
       if (c.provenance && result != 0) {
         c.graph_nodes = std::fopen((c.directory + "/graphnodes-" + std::to_string(c.pid) + ".jsonl").c_str(), "w");
         if (!c.graph_nodes) { c.fail("cannot open graph node output"); result = 0; }
-        else if (!c.check(cuptiSubscribe(&c.graph_subscriber, graph_resource, &c), "subscribe graph resources")) result = 0;
+      }
+      // CUPTI allows one subscriber per process: provenance and launch stacks share it.
+      bool want_launch = c.launch_stacks && c.py.ok;
+      if ((c.provenance || want_launch) && result != 0) {
+        if (!c.check(cuptiSubscribe(&c.graph_subscriber, on_callback, &c), "subscribe callbacks")) result = 0;
         else {
           c.graph_subscribed = true;
           for (auto cbid : {CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED, CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED})
             if (!c.check(cuptiEnableCallback(1, c.graph_subscriber, CUPTI_CB_DOMAIN_RESOURCE, cbid), "enable graph resource callback")) result = 0;
+          if (want_launch) {
+            for (auto cbid : {CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000, CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000,
+                              CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernelExC_v11060, CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernelExC_ptsz_v11060,
+                              CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernel_v9000, CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernel_ptsz_v9000,
+                              CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_v10000, CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_ptsz_v10000})
+              if (!c.check(cuptiEnableCallback(1, c.graph_subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, cbid), "enable runtime launch callback")) result = 0;
+            for (auto cbid : {CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz,
+                              CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz,
+                              CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel, CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz,
+                              CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz})
+              if (!c.check(cuptiEnableCallback(1, c.graph_subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid), "enable driver launch callback")) result = 0;
+          }
         }
       }
       c.initialized = result != 0;
