@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "trainxray"
+version = "0.1.0"
+description = "Full-stack training X-ray for PyTorch & CUDA: external CUPTI flight recorder, aligned CPU/GPU flamegraphs, compiled op provenance, and Perfetto export."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+torch = ["torch>=2.6"]
+trackio = ["trackio>=0.46.0"]
+wandb = ["wandb>=0.20"]
+all = ["torch>=2.6", "trackio>=0.46.0", "wandb>=0.20"]
+
+[project.scripts]
+trainxray = "trainxray.cupti:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+    "ruff>=0.17.6",
+    "torch>=2.6",
+    "trackio>=0.46.0",
+    "ty>=1.0.0",
+    "wandb>=0.20",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trainxray"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: slow or heavy integration tests disabled by default (run with -m slow)",
+]
+addopts = "-m 'not slow'"

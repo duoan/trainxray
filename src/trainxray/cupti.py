@@ -1,0 +1,530 @@
+"""Build, run and export continuous external CUPTI captures.
+
+Examples:
+    trainxray capture -- python train.py
+    trainxray export trainxray_runs/CAPTURE
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import sysconfig
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from trainxray.tracking import ProfileMetricsOptions
+
+SOURCE = Path(__file__).with_name("cupti_native") / "collector.cpp"
+
+
+def _default_cache_dir() -> Path:
+    explicit = os.environ.get("TRAINXRAY_CACHE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
+    return base / "trainxray"
+
+
+def _build_dir() -> Path:
+    return _default_cache_dir() / "cupti-build"
+
+
+def discover_sdk(requested: Path | None = None) -> tuple[Path, Path]:
+    """Find matching CUPTI/CUDA headers and library without importing CUDA."""
+    purelib = Path(sysconfig.get_paths()["purelib"])
+    candidates = (
+        [requested]
+        if requested
+        else [
+            *(
+                Path(os.environ[key])
+                for key in ("CUPTI_ROOT", "CUDA_HOME", "CUDA_PATH")
+                if os.environ.get(key)
+            ),
+            purelib / "nvidia" / "cu13",
+            purelib / "nvidia" / "cuda_cupti",
+            Path("/usr/local/cuda/extras/CUPTI"),
+            Path("/usr/local/cuda"),
+        ]
+    )
+    for candidate in candidates:
+        assert candidate is not None
+        include = candidate / "include"
+        if not (include / "cupti.h").is_file() or not (include / "cuda.h").is_file():
+            continue
+        libraries = sorted(
+            path
+            for directory in (candidate / "lib", candidate / "lib64")
+            for path in directory.glob("libcupti.so*")
+            if path.is_file()
+        )
+        if libraries:
+            return include.resolve(), libraries[-1].resolve()
+    raise RuntimeError(
+        "CUDA 13 CUPTI SDK not found. Use --sdk ROOT containing include/cupti.h, "
+        "include/cuda.h and lib/libcupti.so.* (or lib64). No packages were installed."
+    )
+
+
+def build_collector(sdk: Path | None = None) -> Path:
+    include, library = discover_sdk(sdk)
+    compiler = shutil.which("g++")
+    if compiler is None:
+        raise RuntimeError("g++ is required to build the CUPTI injection library.")
+    digest = hashlib.sha256(
+        SOURCE.read_bytes()
+        + (include / "cupti_version.h").read_bytes()
+        + str(library).encode()
+        + str(library.stat().st_mtime_ns).encode()
+    ).hexdigest()[:16]
+    build_dir = _build_dir()
+    build_dir.mkdir(parents=True, exist_ok=True)
+    destination = build_dir / f"libtrainxray_cupti-{digest}.so"
+    if not destination.exists():
+        temporary = destination.with_suffix(f".{os.getpid()}.tmp.so")
+        try:
+            subprocess.run(
+                [
+                    compiler,
+                    "-std=c++17",
+                    "-O2",
+                    "-shared",
+                    "-fPIC",
+                    "-pthread",
+                    str(SOURCE),
+                    "-I",
+                    str(include),
+                    str(library),
+                    f"-Wl,-rpath,{library.parent}",
+                    "-o",
+                    str(temporary),
+                ],
+                check=True,
+            )
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return destination.resolve()
+
+
+def capture(
+    command: list[str],
+    output: Path,
+    *,
+    sdk: Path | None = None,
+    buffer_mb: int = 2,
+    buffers: int = 8,
+    flush_ms: int = 1000,
+    layers: bool = False,
+    cpu_rate: float = 10,
+    operators: bool = False,
+    provenance: bool = False,
+    metrics: ProfileMetricsOptions | None = None,
+    mode: Literal["full", "flight"] = "full",
+    ring_events: int = 100_000,
+    max_dumps: int = 5,
+    baseline_step: int = 10,
+    live_flush_s: float = 10.0,
+) -> int:
+    """Run one process with environment-only injection and validate its capture."""
+    if operators and provenance:
+        raise ValueError(
+            "--operators (eager) and --provenance (compiled) are separate diagnostic modes."
+        )
+    layers = layers or operators or provenance
+    if not 0 < cpu_rate <= 100:
+        raise ValueError("cpu-rate must be greater than 0 and at most 100 Hz.")
+    if not command:
+        raise ValueError("A workload command is required after --.")
+    if not 2 <= buffers <= 64:
+        raise ValueError("buffers must be between 2 and 64.")
+    if not 1 <= buffer_mb <= 64 or buffers * buffer_mb > 512:
+        raise ValueError("buffer-mb must be 1..64, with buffers * buffer-mb <= 512.")
+    if not 20 <= flush_ms <= 60000:
+        raise ValueError("flush-ms must be between 20 and 60000.")
+    if mode not in ("full", "flight"):
+        raise ValueError(f"mode must be 'full' or 'flight', got {mode!r}.")
+    if not 1000 <= ring_events <= 2_000_000:
+        raise ValueError("ring-events must be between 1000 and 2000000.")
+    if not 0 <= max_dumps <= 100:
+        raise ValueError("max-dumps must be between 0 and 100.")
+    output = output.resolve()
+    if output.exists():
+        raise FileExistsError(f"Capture output already exists: {output}")
+    if os.environ.get("CUDA_INJECTION64_PATH"):
+        raise ValueError("Unset CUDA_INJECTION64_PATH before starting a new collector.")
+    library = build_collector(sdk)
+    output.mkdir(parents=True, exist_ok=False)
+    env = {
+        **os.environ,
+        "CUDA_INJECTION64_PATH": str(library),
+        "TRAINXRAY_DIR": str(output),
+        "TRAINXRAY_BUFFER_MB": str(buffer_mb),
+        "TRAINXRAY_POOL_BUFFERS": str(buffers),
+        "TRAINXRAY_FLUSH_MS": str(flush_ms),
+        "TRAINXRAY_LAYERS": "1" if layers else "0",
+        "TRAINXRAY_OPERATORS": "1" if operators else "0",
+        "TRAINXRAY_PROVENANCE": "1" if provenance else "0",
+        "TRAINXRAY_MODE": mode,
+    }
+    if mode == "flight":
+        env["TRAINXRAY_RING_EVENTS"] = str(ring_events)
+        env["TRAINXRAY_MAX_DUMPS"] = str(max_dumps)
+        env["TRAINXRAY_BASELINE_STEP"] = str(baseline_step)
+    # The shim execs in place; children inherit the target PID and skip injection.
+    shim = (
+        "import os,sys,ctypes; "
+        + (
+            "libc=ctypes.CDLL(None,use_errno=True); "
+            "result=libc.prctl(0x59616d61,os.getppid(),0,0,0); "
+            "assert result==0, 'Cannot grant scoped CPU sampling permission'; "
+            if layers
+            else ""
+        )
+        + "os.environ['TRAINXRAY_TARGET_PID']=str(os.getpid()); "
+        "os.execvpe(sys.argv[1],sys.argv[1:],os.environ)"
+    )
+    manifest: dict[str, Any] = {
+        "command": command,
+        "library": str(library),
+        "started_utc": datetime.now(timezone.utc).isoformat(),
+        "buffer_mb": buffer_mb,
+        "buffers": buffers,
+        "flush_ms": flush_ms,
+        "mode": mode,
+        "layers": layers,
+        "operators": operators,
+        "provenance": provenance,
+        "provenance_schema_version": 2 if provenance else None,
+        "execution_mode": "eager diagnostic" if operators else "workload default",
+        "cpu_rate_hz": cpu_rate if layers else None,
+        "returncode": None,
+        "target_pid": None,
+    }
+    manifest_path = output / "capture.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    started = time.perf_counter()
+    process: subprocess.Popen[bytes] | None = None
+    sampler = None
+    live_publisher = None
+    cancelled: int | None = None
+    cancel_started = 0.0
+
+    def forward(signum, _frame):
+        nonlocal cancelled, cancel_started
+        if cancelled is None:
+            cancelled, cancel_started = signum, time.monotonic()
+        if process is not None and process.poll() is None:
+            try:
+                os.killpg(process.pid, signum)
+            except ProcessLookupError:
+                pass
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    for sig in previous:
+        signal.signal(sig, forward)
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-c", shim, *command],
+            env=env,
+            start_new_session=True,
+        )
+        if layers and mode != "flight":
+            from trainxray.cpu import CpuSampler
+
+            sampler = CpuSampler(process.pid, output, rate=cpu_rate).start()
+        manifest["target_pid"] = process.pid
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+        if mode == "flight" and metrics is not None and metrics.backend != "none":
+            try:
+                from trainxray.tracking import LiveProfilePublisher
+
+                live_publisher = LiveProfilePublisher(
+                    output,
+                    metrics,
+                    run_name=metrics.name or output.name,
+                    config={
+                        "source": "cupti",
+                        "mode": "flight",
+                        "capture_dir": str(output),
+                        "command": command,
+                        "metrics_tags": list(metrics.tags),
+                    },
+                )
+            except Exception as exc:
+                print(
+                    f"Warning: failed to start live metrics publisher ({metrics.backend}): {exc}",
+                    file=sys.stderr,
+                )
+        next_live_flush = time.monotonic() + live_flush_s
+        if cancelled is not None:
+            forward(cancelled, None)
+        while True:
+            try:
+                returncode = process.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if live_publisher is not None and time.monotonic() >= next_live_flush:
+                    try:
+                        live_publisher.poll()
+                    except Exception as exc:
+                        print(
+                            f"Warning: live metrics poll failed: {exc}",
+                            file=sys.stderr,
+                        )
+                    next_live_flush = time.monotonic() + live_flush_s
+                if cancelled is not None and time.monotonic() - cancel_started >= 5:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        returncode = (
+            128 + cancelled
+            if cancelled is not None
+            else (returncode if returncode >= 0 else 128 - returncode)
+        )
+    finally:
+        if process is not None and process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        if cancelled is not None and process is not None:
+            # A group can outlive its leader; cancellation covers descendants too.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if sampler is not None:
+            sampler.stop()
+        if live_publisher is not None:
+            try:
+                live_publisher.close()
+            except Exception as exc:
+                print(
+                    f"Warning: live metrics close failed: {exc}",
+                    file=sys.stderr,
+                )
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    manifest["returncode"] = returncode
+    manifest["workload_wall_seconds"] = time.perf_counter() - started
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    from trainxray.cupti_report import export_capture
+
+    summary = export_capture(output)
+    summary["workload_returncode"] = returncode
+    summary["valid_complete"] = bool(summary["valid_complete"] and returncode == 0)
+    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"CUPTI capture: {output}", flush=True)
+    if not summary["valid_complete"]:
+        print(
+            "Capture is incomplete/invalid; inspect summary.json health_issues.",
+            file=sys.stderr,
+        )
+    if not summary.get("analysis_complete", True):
+        print(
+            "Requested detailed analysis is incomplete; inspect attribution/compiler_provenance health_issues.",
+            file=sys.stderr,
+        )
+    if metrics is not None and metrics.backend != "none":
+        try:
+            from trainxray.tracking import publish_cupti_capture
+
+            run_id = publish_cupti_capture(output, metrics)
+            print(
+                f"Metrics published ({metrics.backend}): project={metrics.project} run_id={run_id}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(
+                f"Warning: failed to publish CUPTI metrics ({metrics.backend}): {exc}",
+                file=sys.stderr,
+            )
+    return returncode or (
+        3
+        if not summary["valid_complete"]
+        else 4
+        if not summary.get("analysis_complete", True)
+        else 0
+    )
+
+
+def main() -> None:
+    from trainxray.tracking import (
+        add_metrics_cli_args,
+        options_from_args,
+        publish_profile_dir,
+    )
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    build = actions.add_parser("build", help="Build the native injection library")
+    build.add_argument("--sdk", type=Path)
+    run = actions.add_parser(
+        "capture", help="Run a workload with external CUPTI injection"
+    )
+    run.add_argument("--sdk", type=Path)
+    run.add_argument("--output", type=Path)
+    run.add_argument("--buffer-mb", type=int, default=2)
+    run.add_argument("--buffers", type=int, default=8)
+    run.add_argument("--flush-ms", type=int, default=1000)
+    run.add_argument(
+        "--layers",
+        action="store_true",
+        help="Collect aligned steps, phases and external CPU stacks",
+    )
+    run.add_argument(
+        "--cpu-rate",
+        type=float,
+        default=10,
+        help="External CPU stack samples per second (default: 10)",
+    )
+    run.add_argument(
+        "--operators",
+        action="store_true",
+        help="Deep eager ATen/module diagnostics; disables train torch.compile and implies --layers",
+    )
+    run.add_argument(
+        "--provenance",
+        action="store_true",
+        help="Compiled FX/Inductor source provenance; diagnostic recompilation, implies --layers",
+    )
+    run.add_argument(
+        "--flight",
+        action="store_const",
+        const="flight",
+        dest="mode",
+        default="full",
+        help="Use bounded online aggregation + anomaly-triggered flight recorder",
+    )
+    run.add_argument("--ring-events", type=int, default=100_000)
+    run.add_argument("--max-dumps", type=int, default=5)
+    run.add_argument("--baseline-step", type=int, default=10)
+    add_metrics_cli_args(run, default_backend="trackio")
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    export = actions.add_parser("export", help="Re-export an existing raw capture")
+    export.add_argument("capture_dir", type=Path)
+    publish = actions.add_parser(
+        "publish",
+        help="Publish existing CUPTI capture or benchmark directories to Trackio/W&B",
+    )
+    publish.add_argument("directories", nargs="+", type=Path)
+    add_metrics_cli_args(publish, default_backend="trackio")
+    serve = actions.add_parser(
+        "serve",
+        help="Serve a capture directory locally for the flamegraph UI and 1-click Perfetto",
+    )
+    serve.add_argument("capture_dir", type=Path)
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=0)
+    serve.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.action == "build":
+            print(build_collector(args.sdk))
+        elif args.action == "capture":
+            command = args.command[1:] if args.command[:1] == ["--"] else args.command
+            output = args.output or Path.cwd() / "trainxray_runs" / datetime.now(
+                timezone.utc
+            ).strftime("%Y%m%dT%H%M%S%fZ")
+            raise SystemExit(
+                capture(
+                    command,
+                    output,
+                    sdk=args.sdk,
+                    buffer_mb=args.buffer_mb,
+                    buffers=args.buffers,
+                    flush_ms=args.flush_ms,
+                    layers=args.layers,
+                    cpu_rate=args.cpu_rate,
+                    operators=args.operators,
+                    provenance=args.provenance,
+                    metrics=options_from_args(args),
+                    mode=args.mode,
+                    ring_events=args.ring_events,
+                    max_dumps=args.max_dumps,
+                    baseline_step=args.baseline_step,
+                )
+            )
+        elif args.action == "publish":
+            options = options_from_args(args)
+            if options.backend == "none":
+                print("Metrics backend is 'none'; nothing to publish.", flush=True)
+                return
+            for directory in args.directories:
+                run_id = publish_profile_dir(directory, options)
+                print(
+                    f"Published {directory} ({options.backend}): "
+                    f"project={options.project} run_id={run_id}",
+                    flush=True,
+                )
+        elif args.action == "serve":
+            import functools
+            import http.server
+            import webbrowser
+
+            directory = args.capture_dir.resolve()
+            if not directory.is_dir():
+                raise RuntimeError(f"Capture directory not found: {directory}")
+            if (
+                not (directory / "timeline.html").exists()
+                and (directory / "trace.json").exists()
+            ):
+                from trainxray.perfetto_export import write_perfetto_trace
+                from trainxray.timeline import write_timeline
+
+                if not (directory / "trace.pftrace.gz").exists():
+                    write_perfetto_trace(directory)
+                write_timeline(directory)
+            handler = functools.partial(
+                http.server.SimpleHTTPRequestHandler, directory=str(directory)
+            )
+            server = http.server.ThreadingHTTPServer((args.host, args.port), handler)
+            host, port = server.server_address[:2]
+            url = f"http://{host}:{port}/timeline.html"
+            print(f"Serving {directory} at {url}", flush=True)
+            print("Press Ctrl+C to stop.", flush=True)
+            if not args.no_browser:
+                webbrowser.open(url)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.server_close()
+        else:
+            from trainxray.cupti_report import export_capture
+
+            summary = export_capture(args.capture_dir)
+            print(args.capture_dir / "summary.json")
+            raise SystemExit(
+                3
+                if not summary["valid_complete"]
+                else 4
+                if not summary.get("analysis_complete", True)
+                else 0
+            )
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        parser.exit(2, f"trainxray: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
