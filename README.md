@@ -269,6 +269,27 @@ uv run trainxray capture --flight --auto-steps -- python examples/plain_train.py
 
 `examples/plain_train.py` has no trainxray code. All 60 steps are found, and the injected 80 ms stall at step 40 lands in `data` (80.9 ms) and is flagged as a straggler. On the compiled Transformer example, run with `--no-timeline`, the median steady-state step is 9.360 ms auto vs 9.291 ms manual (0.7% apart), with 0 recompiles. Overhead is within noise of plain flight mode (`benchmarks/results/rtx5070ti-auto-steps.json`): compiled +0.81% vs +0.87%, eager +1.19% vs +1.19%. Phase durations are host-side spans, so time spent blocked on a full CUDA launch queue lands in whichever phase hits it. Use GPU markers or kernel layers for device-side phase cost.
 
+### Multi-rank diagnosis (`torchrun`, `trainxray diagnose`)
+
+`trainxray capture -- torchrun ...` recognizes the launcher (`torchrun`, `python -m torch.distributed.run`, `deepspeed`, `accelerate`). It instruments only the rank processes: those that have `RANK` set and descend from the launcher. A rank's own helper processes (Inductor compile workers, DataLoader workers) are excluded, because their ancestor rank has already claimed capture. Each collector records its torchrun identity, and trace processes are labelled and ordered by rank.
+
+With two or more ranks, `summary.json["distributed"]` and `distributed.html` (a rank × step heatmap) hold a four-level diagnosis modelled on ARGUS:
+- **L1**: slow-step episodes, classified as transient spike vs persistent level shift (change point).
+- **L2**: in synchronous training every rank's step slows, so L2 splits each rank's excess into GPU compute time inside its GPU step bounds, NCCL kernel time (waiting ranks spin there), and host input time. A robust z-score across ranks then names the culprit and the waiting ranks; the compute CV classifies balance.
+- **L3**: kernels only some ranks run, and kernels shared by all ranks compared across ranks with W1.
+- **L4**: GPU bubble fraction, communication/compute overlap, and a critical-rank estimate.
+
+Real 4-rank DDP runs (`examples/ddp_train.py`, gloo, all 4 ranks sharing one GPU, no trainxray code, `--auto-steps`). Faults were injected at steps 30–35 on one rank:
+
+| injected fault | diagnosis |
+| --- | --- |
+| rank 1: 50 ms GPU spin before forward | `rank 1 compute slow; others wait on it`: +50.2 ms/step; waiting [0, 2, 3]; L3: only rank 1 ran `spin_kernel` (300.9 ms) |
+| rank 1: 50 ms input stall | `rank 1 input slow; others wait on it`: +50.6 ms; compute balanced |
+| all ranks: 50 ms in the all-reduce hook | `synchronized slowdown with no rank-local cause`: no culprit |
+| rank 1: +20 ms compute from step 30 on | `persistent` episode from step 30 (L1 change point 19.5 → 37.3 ms), culprit rank 1 |
+
+Separate host directories (one capture per host) merge with `trainxray diagnose host-a/ host-b/ --html report.html`. Synthetic tests cover the NCCL case (waiting ranks show communication-kernel excess). Real NCCL needs one GPU per rank, which this single-GPU machine can't run. Collective-level wait/transfer splitting (the NCCL profiler plugin) is still on the roadmap.
+
 ### Resident agent with live detection and Prometheus (`--agent`)
 
 `trainxray agent` is a per-host daemon. Flight-mode collectors stream each closed window's clusters to it over a Unix socket, and the instrumented training loop streams its step records the same way. The collector's link never blocks: it is non-blocking with a bounded 4 MB outbox, and whole messages are dropped and counted when the agent is slow or absent. The local `windows-PID.jsonl` stays the source of truth. The agent runs detection as soon as each window closes:

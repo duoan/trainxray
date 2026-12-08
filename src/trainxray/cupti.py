@@ -79,6 +79,28 @@ def discover_sdk(requested: Path | None = None) -> tuple[Path, Path]:
     )
 
 
+LAUNCHERS = {"torchrun", "deepspeed", "accelerate"}
+LAUNCHER_MODULES = {
+    "torch.distributed.run",
+    "torch.distributed.launch",
+    "deepspeed.launcher.runner",
+}
+
+
+def detect_launcher(command: list[str]) -> str | None:
+    """Name of a multi-process launcher at the head of ``command``, if any."""
+    if not command:
+        return None
+    head = Path(command[0]).name
+    if head in LAUNCHERS:
+        return head
+    if head.startswith("python"):
+        for index, arg in enumerate(command[1:-1], start=1):
+            if arg == "-m" and command[index + 1] in LAUNCHER_MODULES:
+                return command[index + 1]
+    return None
+
+
 def _start_agent(
     output: Path, http: str | None
 ) -> tuple[subprocess.Popen, dict[str, Any]]:
@@ -336,8 +358,12 @@ def capture(
     }
     if torchseq is not None:
         env["TRAINXRAY_TORCHSEQ_LIB"] = str(torchseq)
+    launcher = detect_launcher(command)
+    if launcher:
+        env["TRAINXRAY_LAUNCHER"] = "1"
     if auto_steps:
         env["TRAINXRAY_AUTO_STEPS"] = "1"
+        env["TRAINXRAY_MARKERS"] = "1"
         package_root = Path(__file__).resolve().parent
         env["PYTHONPATH"] = os.pathsep.join(
             part
@@ -390,6 +416,7 @@ def capture(
         "torchseq_build_issue": torchseq_reason or None,
         "agent": agent_info or None,
         "auto_steps": auto_steps,
+        "launcher": launcher,
         "provenance_schema_version": 2 if provenance else None,
         "execution_mode": "eager diagnostic" if operators else "workload default",
         "cpu_rate_hz": cpu_rate if layers else None,
@@ -562,6 +589,17 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
+    diagnose_parser = actions.add_parser(
+        "diagnose",
+        help="Cross-rank diagnosis (L1-L4) over one or more capture directories (one per host)",
+    )
+    diagnose_parser.add_argument("directories", nargs="+", type=Path)
+    diagnose_parser.add_argument(
+        "--json", type=Path, default=None, help="Write the full result here"
+    )
+    diagnose_parser.add_argument(
+        "--html", type=Path, default=None, help="Write a rank x step heatmap here"
+    )
     agent_parser = actions.add_parser(
         "agent",
         help="Run a resident per-host agent (Prometheus /metrics, live detection)",
@@ -670,6 +708,20 @@ def main() -> None:
     serve.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     try:
+        if args.action == "diagnose":
+            from trainxray.distributed import (
+                diagnose_directories,
+                render_text,
+                write_heatmap_html,
+            )
+
+            result = diagnose_directories([d.resolve() for d in args.directories])
+            print(render_text(result))
+            if args.html and result.get("present"):
+                write_heatmap_html(result, args.html)
+            if args.json:
+                args.json.write_text(json.dumps(result, indent=2, default=list) + "\n")
+            raise SystemExit(0 if result.get("present") else 1)
         if args.action == "agent":
             from trainxray.agent import main as agent_main
 

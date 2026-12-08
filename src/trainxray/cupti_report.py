@@ -197,6 +197,18 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
 
     origin = min((e["start_ns"] for e in events), default=0)
     trace_events: list[dict[str, Any]] = []
+    from trainxray.distributed import rank_identities
+
+    identities = rank_identities(capture_dir)
+    rank_of = {
+        pid: ident["rank"]
+        for pid, ident in identities.items()
+        if ident["rank"] is not None
+    }
+
+    def rank_suffix(pid: int) -> str:
+        return f" · rank {rank_of[pid]}" if pid in rank_of else ""
+
     lanes: set[tuple[str, str]] = set()
     gpu: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
     gpu_by_pid: dict[int, list[tuple[int, int]]] = defaultdict(list)
@@ -206,7 +218,7 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
         pid, kind = event["pid"], event["kind"]
         start, end = event["start_ns"], event["end_ns"]
         if kind in GPU_KINDS:
-            process = f"PID {pid} GPU {event['device']}"
+            process = f"PID {pid} GPU {event['device']}{rank_suffix(pid)}"
             lane = f"context {event['context']} stream {event['stream']}"
             gpu[(pid, event["device"])].append((start, end))
             gpu_by_pid[pid].append((start, end))
@@ -215,7 +227,7 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
                     end - start
                 )
         else:
-            process = f"PID {pid} CPU"
+            process = f"PID {pid} CPU{rank_suffix(pid)}"
             lane = (
                 f"thread {event['tid']}"
                 if "tid" in event
@@ -240,10 +252,18 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
                 },
             }
         )
+
     # Chrome's pid/tid identifiers are numeric. Metadata carries the readable
     # original PID/device/context/stream labels; event args preserve native IDs.
+    def process_order(name: str) -> tuple[int, str]:
+        rank = name.rsplit("· rank ", 1)[1] if "· rank " in name else ""
+        return (int(rank) if rank.isdigit() else 1 << 30, name)
+
     process_ids = {
-        name: index for index, name in enumerate(sorted({p for p, _ in lanes}), 1)
+        name: index
+        for index, name in enumerate(
+            sorted({p for p, _ in lanes}, key=process_order), 1
+        )
     }
     lane_ids = {key: index for index, key in enumerate(sorted(lanes), 1)}
     for trace_event in trace_events:
@@ -479,6 +499,21 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
             }
         except (ValueError, OSError, UnicodeError) as exc:
             summary["health_issues"].append(f"invalid agent summary: {exc}")
+    if len(identities) >= 2 or len(list(capture_dir.glob("steps-*.jsonl"))) >= 2:
+        from trainxray.distributed import diagnose_capture, write_heatmap_html
+
+        try:
+            distributed = diagnose_capture(
+                capture_dir,
+                None if flight_mode else layer_summary["semantic_intervals"],
+                events,
+            )
+            if distributed.get("present"):
+                write_heatmap_html(distributed, capture_dir / "distributed.html")
+                distributed.pop("heatmap", None)
+            summary["distributed"] = distributed
+        except Exception as exc:  # analysis must not invalidate the capture
+            summary["health_issues"].append(f"distributed analysis failed: {exc!r}")
     from trainxray.windows import kernel_windows, read_native_windows
 
     if flight_mode:

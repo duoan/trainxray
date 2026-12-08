@@ -215,7 +215,7 @@ flowchart TD
   - 开销与 flight 持平（compiled +0.81% vs +0.87%，eager +1.19% vs +1.19%）。
 - 限制与未完成：
   - phase 时长是 host 侧区间，CUDA 队列满时的阻塞会落在恰好撞上的 phase。
-  - compiled 模式下 auto-steps 的端到端 wall 为 6.1 s，flight 为 3.9 s，原因待查。
+  - 已查明：benchmark 中 compiled 模式 auto-steps 端到端 6.1 s vs flight 3.9 s，差值来自 step 语义触发的 baseline flight dump 及其导出，并非 hook 开销；单独复现时两者都是 4.1 s。
   - HF Trainer 未验证（环境未安装 transformers）。
   - 设计 4（多 stream 标记）与 5（框架并行坐标）未做。
 
@@ -276,6 +276,21 @@ flowchart TD
 
 #### 验收
 - `torchrun --nproc_per_node=2`（及合成多 rank 单测）跑通；在 rank 1 注入 50 ms 计算延迟或通信延迟时，L1–L3 `< 2 s` 定位异常 rank、phase、kernel，且正确区分计算慢 vs 通信慢。
+
+#### 进展：P3 第一部分（2026-12-07）
+- **launcher 模式**（设计 1）：识别 torchrun / `torch.distributed.run` / deepspeed / accelerate 后只注入 rank 进程（带 `RANK` 且是 launcher 的后代）。rank 激活时写 `identity-PID.json` 作为认领，子孙进程（Inductor 编译 worker、DataLoader）看到祖先已认领就跳过；launcher 本身不采集。status 写入 host/rank/local_rank/world_size/job_id，trace 进程按 rank 标注并排序。
+- **`--auto-steps` 现在带 GPU marker**：新增 `TRAINXRAY_MARKERS`，不必开 `--layers` 也能得到 GPU step 边界。修复前 auto 模式的 marker 全是 null。
+- **诊断引擎 `distributed.py`**（设计 4）：
+  - L1：滚动中位数 spike + 最小二乘单变点（≥10% 且 t≥6）。滚动基线会在水平偏移后自适应、导致 spike 中断，所以变点后的尾段整体合并为 persistent episode。
+  - L2：把每个 rank 的 excess 拆成 GPU 计算 busy、NCCL kernel 时间、host input，用跨 rank 的鲁棒 z 找出 culprit，并以计算时间 CV 分级。
+  - L3：只在部分 rank 出现的 kernel，以及全 rank 共有 kernel 的 W1 + IQR 比较。
+  - L4：bubble 比例、通信/计算重叠率、critical-rank 估计。
+- **实测**（4 rank DDP，gloo，共享单卡）：计算、输入、全员通信、持续退化四类故障全部判定正确（见 README 表）。flight 模式（无 GPU 边界）也能定位 input culprit，此时措辞会明确“无法区分通信与共享资源”。另外 `trainxray diagnose` 支持多目录（多 host）合并。
+- **未完成**：
+  - NCCL profiler plugin（设计 3）与跨 host 时钟 all_gather 校准（设计 2 高精度路径）。
+  - 真实 NCCL 多卡验证：单卡上 NCCL 不允许多个 rank 共用一张卡，只能用合成数据测试。
+  - L4 的 wait-for 关键路径重构依赖 plugin，目前用“每 step 计算最多的 rank”近似。
+- 已知问题：4 rank 全量导出约 15 s，属于 P0-b 原生导出的范围。
 
 ---
 

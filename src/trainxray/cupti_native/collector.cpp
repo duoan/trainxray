@@ -288,6 +288,7 @@ struct Collector {
   uint64_t window_late = 0, windows_flushed = 0, window_records = 0;
   std::unordered_map<uint64_t, WindowAgg> window_aggs;
   FILE* windows_out = nullptr;
+  std::string identity = "{}";  // host + torchrun coordinates, JSON object
   AgentLink agent;
   std::vector<std::pair<std::string, int64_t>> pending_dumps;
 
@@ -325,7 +326,7 @@ struct Collector {
     std::fprintf(output,
       "{\"initialized\":%s,\"cupti_version\":%u,\"records_written\":%llu,"
       "\"dropped_records\":%llu,\"buffer_starvation\":%llu,\"parse_errors\":%llu,"
-      "\"error\":%s,\"finished\":%s,\"pid\":%d,\"counts\":{"
+      "\"error\":%s,\"finished\":%s,\"pid\":%d,\"identity\":%s,\"counts\":{"
       "\"kernel\":%llu,\"memcpy\":%llu,\"memset\":%llu,\"driver\":%llu,\"synchronization\":%llu,\"runtime\":%llu},"
       "\"launch_stacks\":{\"requested\":%s,\"active\":%s,\"reason\":%s,\"sample_every\":%u,"
       "\"launches\":%llu,\"stack_walks\":%llu,\"no_python_frames\":%llu,\"sampled_out\":%llu,"
@@ -334,7 +335,7 @@ struct Collector {
       "\"backward_records\":%llu,\"backward_without_node\":%llu}}}\n",
       initialized ? "true" : "false", version, (unsigned long long)records,
       (unsigned long long)dropped.load(), (unsigned long long)starvation.load(),
-      (unsigned long long)parse_errors.load(), quote(message.c_str()).c_str(), finished ? "true" : "false", pid,
+      (unsigned long long)parse_errors.load(), quote(message.c_str()).c_str(), finished ? "true" : "false", pid, identity.c_str(),
       (unsigned long long)counts[0], (unsigned long long)counts[1], (unsigned long long)counts[2],
       (unsigned long long)counts[3], (unsigned long long)counts[4], (unsigned long long)counts[5],
       launch_stacks ? "true" : "false", launch_stacks && py.ok ? "true" : "false",
@@ -1090,6 +1091,38 @@ size_t env_number(const char* key, size_t default_value, size_t minimum, size_t 
   if (!*text || *end || value < minimum || value > maximum) throw std::runtime_error(std::string("invalid ") + key);
   return static_cast<size_t>(value);
 }
+// Launcher mode (torchrun, deepspeed, accelerate): the target PID is the
+// launcher, which never touches CUDA. Activate in a process that has RANK set
+// and descends from the launcher, unless an ancestor is already a captured rank
+// (its claim file exists): that excludes a rank's own helpers (Inductor compile
+// workers, DataLoader workers) which inherit RANK.
+pid_t parent_of(pid_t process) {
+  std::string path = "/proc/" + std::to_string(process) + "/stat";
+  FILE* file = std::fopen(path.c_str(), "r");
+  if (!file) return 0;
+  char buffer[1024] = {};
+  size_t n = std::fread(buffer, 1, sizeof buffer - 1, file);
+  std::fclose(file);
+  buffer[n] = 0;
+  const char* close = std::strrchr(buffer, ')');
+  if (!close) return 0;
+  char state = 0; int parent = 0;
+  if (std::sscanf(close + 1, " %c %d", &state, &parent) != 2) return 0;
+  return static_cast<pid_t>(parent);
+}
+
+bool launcher_rank_process(const char* target, const std::string& directory) {
+  const char* rank = std::getenv("RANK");
+  if (!rank || !*rank || !target) return false;
+  pid_t launcher = static_cast<pid_t>(std::atol(target));
+  pid_t process = getppid();
+  for (int depth = 0; process > 1 && depth < 8; ++depth, process = parent_of(process)) {
+    std::string claim = directory + "/identity-" + std::to_string(process) + ".json";
+    if (access(claim.c_str(), F_OK) == 0) return false;
+    if (process == launcher) return true;
+  }
+  return false;
+}
 } // namespace
 
 extern "C" int InitializeInjection() {
@@ -1097,15 +1130,43 @@ extern "C" int InitializeInjection() {
   static int result = 1;
   std::call_once(once, [] {
     const char* target = std::getenv("TRAINXRAY_TARGET_PID");
-    if (target && std::string(target) != std::to_string(getpid())) return;
     const char* directory = std::getenv("TRAINXRAY_DIR");
+    const char* launcher = std::getenv("TRAINXRAY_LAUNCHER");
+    bool launcher_mode = launcher && std::strcmp(launcher, "1") == 0;
+    if (launcher_mode) {
+      // The launcher itself does no GPU work: capture only its rank descendants.
+      if (!directory || !target || !launcher_rank_process(target, directory)) return;
+    } else if (target && std::string(target) != std::to_string(getpid())) {
+      return;
+    }
     if (!directory || !*directory) { result = 0; return; }
     // The state is intentionally process-lifetime: CUPTI may still own buffers
     // after forced flush, and its teardown may invoke registered callbacks.
     collector = new Collector(); Collector& c = *collector; c.directory = directory;
     try {
       const char* layers = std::getenv("TRAINXRAY_LAYERS");
-      c.layers = layers && std::strcmp(layers, "1") == 0;
+      {
+        char host[256] = {};
+        gethostname(host, sizeof host - 1);
+        auto env_or = [](const char* key) { const char* v = std::getenv(key); return std::string(v ? v : ""); };
+        c.identity = "{\"host\":" + Collector::quote(host) +
+          ",\"rank\":" + Collector::quote(env_or("RANK").c_str()) +
+          ",\"local_rank\":" + Collector::quote(env_or("LOCAL_RANK").c_str()) +
+          ",\"world_size\":" + Collector::quote(env_or("WORLD_SIZE").c_str()) +
+          ",\"group_rank\":" + Collector::quote(env_or("GROUP_RANK").c_str()) +
+          ",\"job_id\":" + Collector::quote(env_or("TORCHELASTIC_RUN_ID").c_str()) + "}";
+      }
+      if (launcher_mode) {
+        std::string claim = c.directory + "/identity-" + std::to_string(getpid()) + ".json";
+        if (FILE* file = std::fopen(claim.c_str(), "w")) {
+          std::fprintf(file, "%s\n", c.identity.c_str());
+          std::fclose(file);
+        }
+      }
+      const char* markers = std::getenv("TRAINXRAY_MARKERS");
+      // GPU step/phase markers (CUDA event timestamps + CUSTOM0 correlation)
+      // are needed by both --layers and --auto-steps.
+      c.layers = (layers && std::strcmp(layers, "1") == 0) || (markers && std::strcmp(markers, "1") == 0);
       const char* provenance = std::getenv("TRAINXRAY_PROVENANCE");
       c.provenance = provenance && std::strcmp(provenance, "1") == 0;
       const char* mode_env = std::getenv("TRAINXRAY_MODE");
