@@ -460,6 +460,25 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
     from trainxray.distributions import kernel_distributions
 
     summary["kernel_distributions"] = kernel_distributions(events)
+    agent_path = capture_dir / "agent-summary.json"
+    if agent_path.exists():
+        try:
+            agent_summary = json.loads(agent_path.read_text(encoding="utf-8"))
+            summary["agent"] = {
+                key: agent_summary.get(key)
+                for key in (
+                    "processes",
+                    "messages",
+                    "invalid_messages",
+                    "windows_closed",
+                    "kernel_groups",
+                    "cross_process_scores",
+                    "anomaly_counts",
+                    "recent_anomalies",
+                )
+            }
+        except (ValueError, OSError, UnicodeError) as exc:
+            summary["health_issues"].append(f"invalid agent summary: {exc}")
     from trainxray.windows import kernel_windows, read_native_windows
 
     if flight_mode:

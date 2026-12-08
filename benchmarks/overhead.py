@@ -68,6 +68,7 @@ CONFIGS = {
     "launch-stacks": ["--launch-stacks"],
     "launch-stacks-s16": ["--launch-stacks", "--launch-sample", "16"],
     "flight": ["--flight"],
+    "flight-agent": ["--flight", "--agent", "auto"],
 }
 
 MODES = {

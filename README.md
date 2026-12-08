@@ -254,6 +254,25 @@ uv run trainxray capture --flight --window-ms 250 --metrics-backend none --outpu
 
 128,739 kernel events become 1,014 cluster records (206 KB) over 13 windows. The top-ranked window (15.9 ms of excess kernel time across 5 kernel groups) is one of the two windows that contain the contention. A window's summary size depends on the number of kernel groups, not on the window length. So at the default `--window-ms 10000` the compression ratio grows roughly linearly beyond the ~130× seen with 250 ms windows. This is a single-rank temporal check; ARGUS's cross-rank comparison is roadmap P3.
 
+### Resident agent with live detection and Prometheus (`--agent`)
+
+`trainxray agent` is a per-host daemon. Flight-mode collectors stream each closed window's clusters to it over a Unix socket, and the instrumented training loop streams its step records the same way. The collector's link never blocks: it is non-blocking with a bounded 4 MB outbox, and whole messages are dropped and counted when the agent is slow or absent. The local `windows-PID.jsonl` stays the source of truth. The agent runs detection as soon as each window closes:
+
+- **temporal**: each kernel group is compared with its own recent history. The baseline is the median of recent windows' typical durations, slowdowns only, and the fence comes from the group's own score history.
+- **cross-process**: kernels shared by ≥3 processes are compared across processes, and a process whose distance to its peers exceeds the fence is flagged as a straggler.
+
+It serves Prometheus `/metrics` (window excess GPU time, anomalies, per-kernel typical duration, step duration, straggler steps, collector drops) and JSON `/status`.
+
+```bash
+# capture-scoped agent (summary lands in summary.json["agent"])
+uv run trainxray capture --flight --agent auto --agent-http 127.0.0.1:9464 -- python train.py
+# or one long-running agent per host, shared by every rank
+trainxray agent --socket @trainxray-agent --http 0.0.0.0:9464 --dir /var/lib/trainxray &
+torchrun --nproc-per-node 8 -m trainxray capture --flight --agent @trainxray-agent -- python train.py
+```
+
+In the contention demo above, all 7 live anomalies fall in the contended window, with 0 dropped messages. The agent's cost is within noise (`benchmarks/results/rtx5070ti-agent.json`, n=5): compiled +0.87% vs +0.85% without it, eager +1.22% vs +1.21%. The cross-process check is unit-tested but not yet validated on a multi-GPU host. On a single shared GPU, contention slows every process alike, so it is not a meaningful test there.
+
 <details>
 <summary>Sample <code>summary.json</code> excerpt (<code>demo-provenance</code>)</summary>
 

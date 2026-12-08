@@ -21,6 +21,11 @@
 #include <unordered_map>
 #include <vector>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <cerrno>
+#include <cstddef>
 #include <time.h>
 
 namespace {
@@ -160,6 +165,62 @@ std::vector<Cluster> cluster_durations(std::vector<double> values) {
   return clusters;
 }
 
+// Best-effort link to a resident `trainxray agent` over a Unix socket.
+// Used only from the collector worker thread, never from CUDA/app threads.
+// Non-blocking with a bounded outbox: if the agent is slow or gone, whole
+// messages are dropped and counted; local files remain the source of truth.
+// An address starting with '@' is a Linux abstract socket name.
+struct AgentLink {
+  std::string address, hello;
+  int fd = -1;
+  std::string outbox;
+  uint64_t sent = 0, dropped = 0, connects = 0;
+  std::chrono::steady_clock::time_point next_attempt{};
+  static constexpr size_t kMaxOutbox = size_t(4) << 20;
+
+  bool enabled() const { return !address.empty(); }
+  void close_link() { if (fd >= 0) { ::close(fd); fd = -1; } outbox.clear(); }
+  void try_connect() {
+    if (fd >= 0 || !enabled()) return;
+    auto now = std::chrono::steady_clock::now();
+    if (now < next_attempt) return;
+    next_attempt = now + std::chrono::seconds(2);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    size_t length = address.size();
+    if (length >= sizeof(addr.sun_path)) return;
+    std::memcpy(addr.sun_path, address.data(), length);
+    if (address[0] == '@') addr.sun_path[0] = '\0';
+    socklen_t size = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + length + (address[0] == '@' ? 0 : 1));
+    int sock = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sock < 0) return;
+    if (::connect(sock, reinterpret_cast<sockaddr*>(&addr), size) != 0) { ::close(sock); return; }
+    int flags = fcntl(sock, F_GETFL, 0);
+    fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+    fd = sock;
+    ++connects;
+    outbox = hello;  // every (re)connection starts with identification
+  }
+  void send(const std::string& message) {
+    if (!enabled()) return;
+    try_connect();
+    if (fd < 0 || outbox.size() + message.size() > kMaxOutbox) { ++dropped; return; }
+    outbox += message;
+    ++sent;
+    pump();
+  }
+  void pump() {
+    if (fd < 0) { try_connect(); if (fd < 0) return; }
+    while (!outbox.empty()) {
+      ssize_t n = ::send(fd, outbox.data(), outbox.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (n > 0) { outbox.erase(0, static_cast<size_t>(n)); continue; }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      close_link();  // peer gone: drop the partial stream, reconnect later
+      return;
+    }
+  }
+};
+
 struct WindowAgg {
   uint32_t device = 0, stream = 0, name_id = 0;
   uint32_t seen = 0;
@@ -227,6 +288,7 @@ struct Collector {
   uint64_t window_late = 0, windows_flushed = 0, window_records = 0;
   std::unordered_map<uint64_t, WindowAgg> window_aggs;
   FILE* windows_out = nullptr;
+  AgentLink agent;
   std::vector<std::pair<std::string, int64_t>> pending_dumps;
 
   void fail(const std::string& message) {
@@ -384,18 +446,30 @@ struct Collector {
       line += "]}\n";
       window_records += clusters.size();
       if (std::fwrite(line.data(), 1, line.size(), windows_out) != line.size()) { fail("cannot write windows"); break; }
+      agent.send(line);
     }
     window_aggs.clear();
     ++windows_flushed;
+    if (agent.enabled()) {
+      agent.send("{\"kind\":\"window_close\",\"pid\":" + std::to_string(pid) +
+        ",\"window\":" + std::to_string(current_window) +
+        ",\"window_ns\":" + std::to_string(window_ns) +
+        ",\"origin_ns\":" + std::to_string(window_origin) +
+        ",\"dropped_records\":" + std::to_string(dropped.load()) +
+        ",\"late_events\":" + std::to_string(window_late) +
+        ",\"agent_dropped\":" + std::to_string(agent.dropped) + "}\n");
+    }
   }
   void write_window_meta() {
     if (!windows_out) return;
     std::fprintf(windows_out,
       "{\"kind\":\"window_meta\",\"pid\":%d,\"origin_ns\":%llu,\"window_ns\":%llu,"
-      "\"windows\":%llu,\"records\":%llu,\"late_events\":%llu}\n",
+      "\"windows\":%llu,\"records\":%llu,\"late_events\":%llu,"
+      "\"agent_sent\":%llu,\"agent_dropped\":%llu,\"agent_connects\":%llu}\n",
       pid, (unsigned long long)window_origin, (unsigned long long)window_ns,
       (unsigned long long)windows_flushed, (unsigned long long)window_records,
-      (unsigned long long)window_late);
+      (unsigned long long)window_late, (unsigned long long)agent.sent,
+      (unsigned long long)agent.dropped, (unsigned long long)agent.connects);
   }
   void window_add(uint64_t key, uint32_t device, uint32_t stream, uint32_t name_id, uint64_t start, uint64_t dur) {
     if (!window_origin) window_origin = start;
@@ -808,6 +882,7 @@ struct Collector {
       }
       if (have) parse(index);
       if (flight_mode) process_pending_dumps();
+      if (agent.enabled()) agent.pump();
       drain_launch_stacks();
       if (std::chrono::steady_clock::now() >= next_clock) {
         calibrate_clock(); next_clock = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -830,6 +905,14 @@ struct Collector {
     if (windows_out) {
       flush_window();
       write_window_meta();
+      if (agent.enabled()) {
+        agent.send("{\"kind\":\"bye\",\"pid\":" + std::to_string(pid) + "}\n");
+        for (int i = 0; i < 50 && !agent.outbox.empty() && agent.fd >= 0; ++i) {
+          agent.pump();
+          if (!agent.outbox.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        agent.close_link();
+      }
       if (std::fclose(windows_out) != 0) fail("cannot close windows");
       windows_out = nullptr;
     }
@@ -1037,6 +1120,16 @@ extern "C" int InitializeInjection() {
         c.max_dumps = env_number("TRAINXRAY_MAX_DUMPS", 5, 0, 100);
         c.event_ring.resize(c.ring_capacity);
         c.window_ns = env_number("TRAINXRAY_WINDOW_MS", 10000, 0, 3600000) * 1000000ULL;
+        if (const char* socket_env = std::getenv("TRAINXRAY_AGENT_SOCKET")) {
+          c.agent.address = socket_env;
+          char host[256] = {};
+          gethostname(host, sizeof host - 1);
+          auto env_or = [](const char* key) { const char* v = std::getenv(key); return std::string(v ? v : ""); };
+          c.agent.hello = "{\"kind\":\"hello\",\"source\":\"collector\",\"pid\":" + std::to_string(c.pid) +
+            ",\"host\":" + c.quote(host) + ",\"rank\":" + c.quote(env_or("RANK").c_str()) +
+            ",\"local_rank\":" + c.quote(env_or("LOCAL_RANK").c_str()) +
+            ",\"world_size\":" + c.quote(env_or("WORLD_SIZE").c_str()) + "}\n";
+        }
         c.marker_ring.resize(c.marker_ring_capacity);
       }
       std::filesystem::create_directories(c.directory);

@@ -79,6 +79,53 @@ def discover_sdk(requested: Path | None = None) -> tuple[Path, Path]:
     )
 
 
+def _start_agent(
+    output: Path, http: str | None
+) -> tuple[subprocess.Popen, dict[str, Any]]:
+    """Start a capture-scoped agent on an abstract socket and wait until it listens."""
+    address = f"@trainxray-{os.getpid()}-{os.urandom(4).hex()}"
+    ready = output / "agent-ready.json"
+    command = [
+        sys.executable,
+        "-m",
+        "trainxray",
+        "agent",
+        "--socket",
+        address,
+        "--dir",
+        str(output),
+        "--ready-file",
+        str(ready),
+    ]
+    if http:
+        command += ["--http", http]
+    process = subprocess.Popen(command, start_new_session=True)
+    deadline = time.monotonic() + 15
+    while not ready.exists():
+        if process.poll() is not None or time.monotonic() > deadline:
+            process.kill()
+            raise RuntimeError("trainxray agent failed to start")
+        time.sleep(0.05)
+    info = {"socket": address, "managed": True, **json.loads(ready.read_text())}
+    if info.get("http_port"):
+        host = (http or "").rpartition(":")[0] or "127.0.0.1"
+        info["metrics_url"] = f"http://{host}:{info['http_port']}/metrics"
+        print(f"trainxray agent metrics: {info['metrics_url']}", flush=True)
+    return process, info
+
+
+def _stop_agent(process: subprocess.Popen) -> None:
+    """Let the agent drain final windows (collectors send on exit), then stop it."""
+    if process.poll() is None:
+        time.sleep(0.3)
+        process.send_signal(signal.SIGTERM)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
 def build_torchseq() -> tuple[Path | None, str]:
     """Build the optional libtorch helper for eager backward -> forward joins.
 
@@ -227,6 +274,8 @@ def capture(
     launch_stacks: bool = False,
     launch_sample: int = 1,
     window_ms: int = 10_000,
+    agent: str | None = None,
+    agent_http: str | None = None,
 ) -> int:
     """Run one process with environment-only injection and validate its capture."""
     if operators and provenance:
@@ -254,6 +303,10 @@ def capture(
         raise ValueError("window-ms must be between 0 (disabled) and 3600000.")
     if not 1 <= launch_sample <= 1_000_000:
         raise ValueError("launch-sample must be between 1 and 1000000.")
+    if agent is not None and mode != "flight":
+        raise ValueError(
+            "--agent streams online window summaries; it requires --flight."
+        )
     if launch_stacks and mode == "flight":
         raise ValueError(
             "--launch-stacks needs full kernel records; it is not yet supported with --flight."
@@ -282,6 +335,14 @@ def capture(
     }
     if torchseq is not None:
         env["TRAINXRAY_TORCHSEQ_LIB"] = str(torchseq)
+    agent_process = None
+    agent_info: dict[str, Any] = {}
+    if agent == "auto":
+        agent_process, agent_info = _start_agent(output, agent_http)
+        env["TRAINXRAY_AGENT_SOCKET"] = agent_info["socket"]
+    elif agent is not None:
+        env["TRAINXRAY_AGENT_SOCKET"] = agent
+        agent_info = {"socket": agent, "managed": False}
     if mode == "flight":
         env["TRAINXRAY_RING_EVENTS"] = str(ring_events)
         env["TRAINXRAY_MAX_DUMPS"] = str(max_dumps)
@@ -314,6 +375,7 @@ def capture(
         "launch_stacks": launch_stacks,
         "launch_sample": launch_sample if launch_stacks else None,
         "torchseq_build_issue": torchseq_reason or None,
+        "agent": agent_info or None,
         "provenance_schema_version": 2 if provenance else None,
         "execution_mode": "eager diagnostic" if operators else "workload default",
         "cpu_rate_hz": cpu_rate if layers else None,
@@ -431,6 +493,8 @@ def capture(
                 )
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+    if agent_process is not None:
+        _stop_agent(agent_process)
     manifest["returncode"] = returncode
     manifest["workload_wall_seconds"] = time.perf_counter() - started
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
@@ -484,6 +548,16 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
+    agent_parser = actions.add_parser(
+        "agent",
+        help="Run a resident per-host agent (Prometheus /metrics, live detection)",
+    )
+    agent_parser.add_argument("--socket", default="@trainxray-agent")
+    agent_parser.add_argument("--http", default=None)
+    agent_parser.add_argument("--dir", type=Path, default=None)
+    agent_parser.add_argument(
+        "--ready-file", type=Path, default=None, help=argparse.SUPPRESS
+    )
     build = actions.add_parser("build", help="Build the native injection library")
     build.add_argument("--sdk", type=Path)
     run = actions.add_parser(
@@ -540,6 +614,19 @@ def main() -> None:
         default=10_000,
         help="With --flight, GPU-time window for online kernel cluster summaries (0 disables)",
     )
+    run.add_argument(
+        "--agent",
+        default=None,
+        metavar="auto|SOCKET",
+        help="With --flight, stream online summaries to a trainxray agent: 'auto' starts "
+        "one for this capture, otherwise a socket path or @abstract-name",
+    )
+    run.add_argument(
+        "--agent-http",
+        default=None,
+        metavar="HOST:PORT",
+        help="With --agent auto, serve /metrics and /status here (port 0 = any free port)",
+    )
     run.add_argument("--ring-events", type=int, default=100_000)
     run.add_argument("--max-dumps", type=int, default=5)
     run.add_argument("--baseline-step", type=int, default=10)
@@ -563,6 +650,18 @@ def main() -> None:
     serve.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     try:
+        if args.action == "agent":
+            from trainxray.agent import main as agent_main
+
+            forwarded = ["--socket", args.socket]
+            for flag, value in (
+                ("--http", args.http),
+                ("--dir", args.dir),
+                ("--ready-file", args.ready_file),
+            ):
+                if value is not None:
+                    forwarded += [flag, str(value)]
+            raise SystemExit(agent_main(forwarded))
         if args.action == "build":
             print(build_collector(args.sdk))
         elif args.action == "capture":
@@ -590,6 +689,8 @@ def main() -> None:
                     launch_stacks=args.launch_stacks,
                     launch_sample=args.launch_sample,
                     window_ms=args.window_ms,
+                    agent=args.agent,
+                    agent_http=args.agent_http,
                 )
             )
         elif args.action == "publish":

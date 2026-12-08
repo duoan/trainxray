@@ -48,6 +48,8 @@ class TrainingTimeline:
         self._baseline_dumped = False
         self._last_step: int | None = None
         self._step_count = 0
+        self._agent: Any = None
+        self._agent_address = os.environ.get("TRAINXRAY_AGENT_SOCKET")
         if self.enabled:
             directory = Path(os.environ["TRAINXRAY_DIR"])
             self.handle = (directory / f"semantics-{os.getpid()}.jsonl").open("w")
@@ -79,10 +81,40 @@ class TrainingTimeline:
             ):
                 self._trigger_dump(b"baseline_exit", self._last_step)
         finally:
+            if self._agent is not None:
+                self._agent.close()
             if self.steps_handle:
                 self.steps_handle.close()
             if self.handle:
                 self.handle.close()
+
+    def _send_agent(self, record: dict[str, Any]) -> None:
+        """Best effort, never blocks training: drop the record on any failure."""
+        if not self._agent_address:
+            return
+        import socket
+
+        try:
+            if self._agent is None:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                address = self._agent_address
+                sock.connect("\0" + address[1:] if address.startswith("@") else address)
+                sock.setblocking(False)
+                sock.send(
+                    (
+                        json.dumps(
+                            {"kind": "hello", "source": "timeline", "pid": os.getpid()}
+                        )
+                        + "\n"
+                    ).encode()
+                )
+                self._agent = sock
+            self._agent.send((json.dumps({"kind": "step", **record}) + "\n").encode())
+        except OSError:
+            if self._agent is not None:
+                self._agent.close()
+            self._agent = None
+            self._agent_address = None  # stop retrying in the hot loop
 
     def _trigger_dump(self, reason: bytes, step: int) -> None:
         if self.handle and self._semantic_buffer:
@@ -182,21 +214,18 @@ class TrainingTimeline:
                 )
                 self._last_step = step_num
                 self._step_count += 1
+                step_entry = {
+                    "step": step_num,
+                    "pid": os.getpid(),
+                    "duration_ms": dur_ms,
+                    "phases": self.step_phases,
+                    "is_straggler": is_straggler,
+                    "timestamp_ns": self.step_record["end_ns"],
+                }
                 if self.steps_handle is not None:
-                    self.steps_handle.write(
-                        json.dumps(
-                            {
-                                "step": step_num,
-                                "pid": os.getpid(),
-                                "duration_ms": dur_ms,
-                                "phases": self.step_phases,
-                                "is_straggler": is_straggler,
-                                "timestamp_ns": self.step_record["end_ns"],
-                            }
-                        )
-                        + "\n"
-                    )
+                    self.steps_handle.write(json.dumps(step_entry) + "\n")
                     self.steps_handle.flush()
+                self._send_agent(step_entry)
                 if not self._baseline_dumped and step_num >= self._baseline_step:
                     self._baseline_dumped = True
                     self._last_dump_step = step_num

@@ -178,6 +178,15 @@ flowchart TD
 - **开销与退出等待（X1，n=5）**：flight + 在线窗口：compiled +0.81%（CUPTI +0.84%），eager +1.19%（CUPTI +1.21%），RSS +37 MB。端到端 wall（含导出）：eager **2.4 s vs 14.6 s**（baseline 2.2 s），compiled 3.9 s vs 8.7 s。**always-on 路径的退出等待已基本消除**。
 - 剩余（P0-b）：UDS 常驻 Processor、多进程汇聚、触发式 Perfetto 窗口、全量模式原生导出。
 
+#### 进展：P0-b 第一部分（2026-12-07）
+- `trainxray agent`：每主机常驻，asyncio + 标准库实现，Unix socket（含 Linux 抽象命名空间）。collector worker 线程以非阻塞方式发送，outbox 上限 4 MB，满了就丢弃整条消息并计数，断线每 2 s 重连，每次连接先发 hello（pid/host/RANK/LOCAL_RANK/WORLD_SIZE）。`TrainingTimeline` 也会推送 step 记录。本地 `windows-PID.jsonl` 仍是权威数据。
+- 在线检测：
+  - 时间维：基线取最近窗口 typical 值的中位数。这是一次真实误报修出来的：一个变快的窗口把均值拉低，导致下一个正常窗口被误判为变慢。只报变慢，且要求 ≥5%，fence 取自本组历史 score 的 Tukey 上界。
+  - 跨进程：同一 kernel ≥3 个进程时比较近期混合分布（ARGUS L3 的单机版本）。
+- Prometheus `/metrics` + `/status`；`agent-anomalies.jsonl`；退出时写 `agent-summary.json`，并入 `summary.json["agent"]`。
+- 实测：contention demo 中 7 条实时异常全部落在被争用的窗口，738 条消息 0 丢失；agent 无监听时 collector 正常降级（GPU 测试覆盖）。开销（n=5）：compiled +0.87% vs flight +0.85%，eager +1.22% vs +1.21%，在噪声内。
+- 未完成：跨进程检测缺少多 GPU 实机验证（单卡上 SM 争用会同时拖慢所有进程，无法验证）；agent 侧触发 Perfetto 窗口与全量模式原生导出仍待做。
+
 ---
 
 ### P1：零代码接入与自动训练语义（解决 G3）
