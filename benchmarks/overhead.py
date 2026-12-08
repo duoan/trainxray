@@ -73,6 +73,7 @@ CONFIGS = {
     "flight-manual-steps": ["--flight", "--layers", "--cpu-rate", "10"],
     "flight-auto-steps": ["--flight", "--auto-steps"],
     "memory": ["--memory"],
+    "graph-trace": ["--graph-trace"],
 }
 
 # Extra workload arguments per config (the example's manual timeline is a

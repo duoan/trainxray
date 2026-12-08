@@ -303,6 +303,7 @@ def capture(
     device_metrics: bool = True,
     device_period_ms: int = 100,
     memory: bool = False,
+    graph_trace: bool = False,
 ) -> int:
     """Run one process with environment-only injection and validate its capture."""
     if operators and provenance:
@@ -378,6 +379,13 @@ def capture(
         env["TRAINXRAY_STATIC_PROVENANCE"] = "1"
     if memory:
         env["TRAINXRAY_MEMORY"] = "1"
+    if graph_trace:
+        if launch_stacks or provenance:
+            raise ValueError(
+                "--graph-trace records graphs, not kernel nodes; it cannot be combined "
+                "with --launch-stacks or --provenance."
+            )
+        env["TRAINXRAY_GRAPH_TRACE"] = "1"
     # Always guard against torch.profiler taking over CUPTI (RFC X3).
     env["TRAINXRAY_GUARD_PROFILER"] = "1"
     # sitecustomize: step detection, provenance, profiler guard
@@ -435,6 +443,7 @@ def capture(
         "auto_steps": auto_steps,
         "static_provenance": static_provenance,
         "memory": memory,
+        "graph_trace": graph_trace,
         "device_metrics_period_ms": device_period_ms if device_metrics else None,
         "launcher": launcher,
         "provenance_schema_version": 2 if provenance else None,
@@ -717,6 +726,12 @@ def main() -> None:
     )
     run.add_argument("--device-period-ms", type=int, default=100)
     run.add_argument(
+        "--graph-trace",
+        action="store_true",
+        help="Record one span per CUDA Graph launch instead of per kernel node "
+        "(cheaper for graph-replay workloads; kernels inside graphs are not itemized)",
+    )
+    run.add_argument(
         "--memory",
         action="store_true",
         help="Record CUDA caching-allocator history; snapshot at exit and on OOM (peak, "
@@ -818,6 +833,7 @@ def main() -> None:
                     device_metrics=args.device_metrics,
                     device_period_ms=args.device_period_ms,
                     memory=args.memory,
+                    graph_trace=args.graph_trace,
                 )
             )
         elif args.action == "publish":

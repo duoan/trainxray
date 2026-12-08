@@ -757,6 +757,16 @@ struct Collector {
           ",\"dynamic_shared_bytes\":" + std::to_string(r->dynamicSharedMemory);
         device = r->deviceId; context = r->contextId; stream = r->streamId; correlation = r->correlationId; break;
       }
+      case CUPTI_ACTIVITY_KIND_GRAPH_TRACE: {
+        // --graph-trace: one span per CUDA Graph launch instead of one record
+        // per kernel node. Treated as a kernel-kind span named by graph id so
+        // every downstream aggregation (stats, windows, flamegraphs) applies.
+        auto* r = reinterpret_cast<CUpti_ActivityGraphTrace2*>(record);
+        fallback = "cudaGraph#" + std::to_string(r->graphId);
+        kind = "kernel"; name = fallback.c_str(); start = r->start; end = r->end;
+        extra = ",\"graph_id\":" + std::to_string(r->graphId) + ",\"graph_node_id\":0,\"graph_trace\":true";
+        device = r->deviceId; context = r->contextId; stream = r->streamId; correlation = r->correlationId; break;
+      }
       case CUPTI_ACTIVITY_KIND_MEMCPY: {
         auto* r = reinterpret_cast<CUpti_ActivityMemcpy6*>(record);
         kind = "memcpy"; name = "memcpy"; index = 1; start = r->start; end = r->end;
@@ -1249,6 +1259,13 @@ extern "C" int InitializeInjection() {
                         CUPTI_ACTIVITY_KIND_MEMSET, CUPTI_ACTIVITY_KIND_DRIVER, CUPTI_ACTIVITY_KIND_SYNCHRONIZATION}) {
         if (!c.check(cuptiActivityEnable(kind), "enable activity")) { result = 0; break; }
         c.enabled.push_back(kind);
+      }
+      if (result != 0) {
+        const char* graph_env = std::getenv("TRAINXRAY_GRAPH_TRACE");
+        if (graph_env && std::strcmp(graph_env, "1") == 0) {
+          if (!c.check(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_GRAPH_TRACE), "enable graph trace")) result = 0;
+          else c.enabled.push_back(CUPTI_ACTIVITY_KIND_GRAPH_TRACE);
+        }
       }
       if (c.layers && result != 0) {
         // Runtime API detail and CUSTOM0 mappings are opt-in aligned layers.

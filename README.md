@@ -269,6 +269,10 @@ uv run trainxray capture --flight --auto-steps -- python examples/plain_train.py
 
 `examples/plain_train.py` has no trainxray code. All 60 steps are found, and the injected 80 ms stall at step 40 lands in `data` (80.9 ms) and is flagged as a straggler. On the compiled Transformer example, run with `--no-timeline`, the median steady-state step is 9.360 ms auto vs 9.291 ms manual (0.7% apart), with 0 recompiles. Overhead is within noise of plain flight mode (`benchmarks/results/rtx5070ti-auto-steps.json`): compiled +0.81% vs +0.87%, eager +1.19% vs +1.19%. Phase durations are host-side spans, so time spent blocked on a full CUDA launch queue lands in whichever phase hits it. Use GPU markers or kernel layers for device-side phase cost.
 
+### CUDA Graph trace mode (`--graph-trace`)
+
+For workloads that replay CUDA Graphs (`torch.compile` with cudagraph trees, `mode="reduce-overhead"`), `--graph-trace` enables CUPTI's graph-level activity. Each graph launch becomes one `cudaGraph#<id>` span instead of one record per kernel node, and stats, kernel windows and flamegraphs work on those spans unchanged. On the compiled Transformer, 15,163 in-graph kernel records become 118 graph spans and total records halve. Overhead (`benchmarks/results/rtx5070ti-graph-trace.json`, n=5) drops from **+0.89% to +0.11%**, and end-to-end time from 9.0 s to 5.3 s. The trade-off is that kernels inside graphs aren't itemized, so it can't be combined with `--launch-stacks` or `--provenance`. Use it as the always-on mode, and switch to per-kernel records when you need to look inside a graph.
+
 ### Memory: peak, fragmentation, allocation sites, OOM snapshot (`--memory`)
 
 `--memory` turns on PyTorch's caching-allocator history in the target with no code changes (Python stacks, bounded ring). It writes a snapshot at exit and, through the allocator's OOM observer, at the moment of an out-of-memory error, before the exception unwinds. `summary.json["memory"]` reconstructs:
