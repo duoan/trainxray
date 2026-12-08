@@ -13,6 +13,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+_manual_timelines = 0
+
+
+def manual_timeline_count() -> int:
+    """Hand-instrumented timelines created in this process (auto-steps defers to them)."""
+    return _manual_timelines
+
 
 def is_straggler_duration(duration_ms: float, window: Sequence[float]) -> bool:
     """Detect a step-duration outlier using rolling median and MAD."""
@@ -28,8 +35,15 @@ def is_straggler_duration(duration_ms: float, window: Sequence[float]) -> bool:
 class TrainingTimeline:
     """Record submission spans and separately correlated GPU stream boundaries."""
 
-    def __init__(self, device: Any):
-        self.enabled = os.environ.get("TRAINXRAY_LAYERS") == "1"
+    def __init__(self, device: Any, auto: bool = False):
+        global _manual_timelines
+        if not auto:
+            _manual_timelines += 1
+        self.auto = auto
+        self.enabled = (
+            os.environ.get("TRAINXRAY_LAYERS") == "1"
+            or os.environ.get("TRAINXRAY_AUTO_STEPS") == "1"
+        )
         self.flight = os.environ.get("TRAINXRAY_MODE") == "flight"
         self.device = device
         self.handle = None
@@ -216,6 +230,7 @@ class TrainingTimeline:
                 self._step_count += 1
                 step_entry = {
                     "step": step_num,
+                    "source": "auto" if self.auto else "manual",
                     "pid": os.getpid(),
                     "duration_ms": dur_ms,
                     "phases": self.step_phases,

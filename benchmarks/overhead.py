@@ -69,7 +69,14 @@ CONFIGS = {
     "launch-stacks-s16": ["--launch-stacks", "--launch-sample", "16"],
     "flight": ["--flight"],
     "flight-agent": ["--flight", "--agent", "auto"],
+    # Step semantics: manual TrainingTimeline vs zero-code detection.
+    "flight-manual-steps": ["--flight", "--layers", "--cpu-rate", "10"],
+    "flight-auto-steps": ["--flight", "--auto-steps"],
 }
+
+# Extra workload arguments per config (the example's manual timeline is a
+# no-op unless --layers or --auto-steps enables it; --no-timeline removes it).
+WORKLOAD_ARGS = {"flight-auto-steps": ["--no-timeline"]}
 
 MODES = {
     # Compiled: generous warmup covers Dynamo/Inductor compile and CUDA graph recording.
@@ -94,6 +101,7 @@ def run_once(mode: str, config: Config, workdir: Path) -> dict[str, float]:
         "--timing-json",
         str(timing),
         *spec["args"],
+        *WORKLOAD_ARGS.get(config.name, []),
     ]
     if config.capture_args is None:
         command = workload

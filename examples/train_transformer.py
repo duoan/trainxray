@@ -213,6 +213,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--stall-ms", type=float, default=60.0)
     parser.add_argument(
+        "--no-timeline",
+        action="store_true",
+        help="Skip manual TrainingTimeline calls (to compare with capture --auto-steps)",
+    )
+    parser.add_argument(
         "--gpu-contention-steps",
         default=None,
         metavar="START:END",
@@ -231,6 +236,23 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--warmup-steps", type=int, default=5)
     return parser.parse_args()
+
+
+class _NullTimeline:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def begin_step(self, _step):
+        pass
+
+    def phase(self, _name):
+        pass
+
+    def end_step(self):
+        pass
 
 
 def main() -> None:
@@ -301,7 +323,7 @@ def main() -> None:
     pin_memory = device.type == "cuda"
 
     with (
-        TrainingTimeline(device) as timeline,
+        _NullTimeline() if args.no_timeline else TrainingTimeline(device) as timeline,
         OperatorCapture(loss_module, device) as operator_capture,
     ):
         window_t0 = None

@@ -276,6 +276,7 @@ def capture(
     window_ms: int = 10_000,
     agent: str | None = None,
     agent_http: str | None = None,
+    auto_steps: bool = False,
 ) -> int:
     """Run one process with environment-only injection and validate its capture."""
     if operators and provenance:
@@ -335,6 +336,18 @@ def capture(
     }
     if torchseq is not None:
         env["TRAINXRAY_TORCHSEQ_LIB"] = str(torchseq)
+    if auto_steps:
+        env["TRAINXRAY_AUTO_STEPS"] = "1"
+        package_root = Path(__file__).resolve().parent
+        env["PYTHONPATH"] = os.pathsep.join(
+            part
+            for part in (
+                str(package_root / "_autoinject"),
+                str(package_root.parent),  # keep trainxray importable in the target
+                env.get("PYTHONPATH", ""),
+            )
+            if part
+        )
     agent_process = None
     agent_info: dict[str, Any] = {}
     if agent == "auto":
@@ -376,6 +389,7 @@ def capture(
         "launch_sample": launch_sample if launch_stacks else None,
         "torchseq_build_issue": torchseq_reason or None,
         "agent": agent_info or None,
+        "auto_steps": auto_steps,
         "provenance_schema_version": 2 if provenance else None,
         "execution_mode": "eager diagnostic" if operators else "workload default",
         "cpu_rate_hz": cpu_rate if layers else None,
@@ -615,6 +629,12 @@ def main() -> None:
         help="With --flight, GPU-time window for online kernel cluster summaries (0 disables)",
     )
     run.add_argument(
+        "--auto-steps",
+        action="store_true",
+        help="Detect training steps and phases with no code changes (optimizer, "
+        "autograd and module hooks injected via sitecustomize)",
+    )
+    run.add_argument(
         "--agent",
         default=None,
         metavar="auto|SOCKET",
@@ -691,6 +711,7 @@ def main() -> None:
                     window_ms=args.window_ms,
                     agent=args.agent,
                     agent_http=args.agent_http,
+                    auto_steps=args.auto_steps,
                 )
             )
         elif args.action == "publish":

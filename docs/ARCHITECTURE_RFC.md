@@ -205,6 +205,20 @@ flowchart TD
 - `examples/train_transformer.py` 删除全部 `TrainingTimeline` 调用后，自动识别的 step 边界与手动标注误差 `< 1%` step 时长。
 - HF Trainer 与纯 PyTorch 循环各一个示例零修改跑通。
 
+#### 进展：P1 第一部分（2026-12-07）
+- 已实现设计 1–3：`--auto-steps` 通过 `PYTHONPATH` 注入 `sitecustomize`，用 meta-path finder 等待 `import torch` 完成后再挂钩，会链式执行被遮蔽的原 sitecustomize，任何异常都不会影响训练脚本。
+  - 挂钩点：optimizer 全局 pre/post hook（leader optimizer 定义 step）、`torch.autograd.backward` 包装（支持嵌套）、一次性 module forward pre-hook（触发即移除，`is_compiling()` / `no_grad` 时保持挂起）。
+  - 输出直接复用 `TrainingTimeline`（`auto=True`；脚本若手动创建 timeline，则自动模式让位）。
+- 验收：
+  - `train_transformer.py --no-timeline`（编译态）：稳态 step 中位数自动 9.360 ms vs 手动 9.291 ms（0.74%，两次独立运行），注入的 80 ms stall 均归入 data 并触发 straggler dump，0 次 recompile。
+  - 纯 PyTorch 示例 `examples/plain_train.py`（含梯度累积、no_grad eval）零修改跑通，60/60 step。
+  - 开销与 flight 持平（compiled +0.81% vs +0.87%，eager +1.19% vs +1.19%）。
+- 限制与未完成：
+  - phase 时长是 host 侧区间，CUDA 队列满时的阻塞会落在恰好撞上的 phase。
+  - compiled 模式下 auto-steps 的端到端 wall 为 6.1 s，flight 为 3.9 s，原因待查。
+  - HF Trainer 未验证（环境未安装 transformers）。
+  - 设计 4（多 stream 标记）与 5（框架并行坐标）未做。
+
 ---
 
 ### P2：CPU→GPU 因果 Profile 层（解决 G4）

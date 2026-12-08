@@ -254,6 +254,21 @@ uv run trainxray capture --flight --window-ms 250 --metrics-backend none --outpu
 
 128,739 kernel events become 1,014 cluster records (206 KB) over 13 windows. The top-ranked window (15.9 ms of excess kernel time across 5 kernel groups) is one of the two windows that contain the contention. A window's summary size depends on the number of kernel groups, not on the window length. So at the default `--window-ms 10000` the compression ratio grows roughly linearly beyond the ~130× seen with 250 ms windows. This is a single-rank temporal check; ARGUS's cross-rank comparison is roadmap P3.
 
+### Zero-code steps and phases (`--auto-steps`)
+
+You don't need to add any `TrainingTimeline` calls. `--auto-steps` puts a `sitecustomize` on the target's `PYTHONPATH`. Once `import torch` finishes, it installs three global hooks:
+- optimizer step pre/post hooks: the first optimizer to step leads, and its post hook closes the step;
+- a wrapper around `torch.autograd.backward`;
+- a one-shot module forward pre-hook for the first grad-enabled top-level forward. It is removed when it fires, so compiled regions never see it.
+
+Each step is split into `data`, `forward`, `backward`, `gradient_processing` and `optimizer`. Gradient accumulation is handled, a second optimizer (GAN-style) doesn't split the step, and `no_grad` eval forwards are ignored. Steps go through the same pipeline as manual instrumentation: GPU markers, straggler detection, flight dumps and agent streaming. A script that builds its own `TrainingTimeline` turns auto mode off, and any `sitecustomize` it shadows still runs.
+
+```bash
+uv run trainxray capture --flight --auto-steps -- python examples/plain_train.py --accumulate 2 --stall-step 40
+```
+
+`examples/plain_train.py` has no trainxray code. All 60 steps are found, and the injected 80 ms stall at step 40 lands in `data` (80.9 ms) and is flagged as a straggler. On the compiled Transformer example, run with `--no-timeline`, the median steady-state step is 9.360 ms auto vs 9.291 ms manual (0.7% apart), with 0 recompiles. Overhead is within noise of plain flight mode (`benchmarks/results/rtx5070ti-auto-steps.json`): compiled +0.81% vs +0.87%, eager +1.19% vs +1.19%. Phase durations are host-side spans, so time spent blocked on a full CUDA launch queue lands in whichever phase hits it. Use GPU markers or kernel layers for device-side phase cost.
+
 ### Resident agent with live detection and Prometheus (`--agent`)
 
 `trainxray agent` is a per-host daemon. Flight-mode collectors stream each closed window's clusters to it over a Unix socket, and the instrumented training loop streams its step records the same way. The collector's link never blocks: it is non-blocking with a bounded 4 MB outbox, and whole messages are dropped and counted when the agent is slow or absent. The local `windows-PID.jsonl` stays the source of truth. The agent runs detection as soon as each window closes:
