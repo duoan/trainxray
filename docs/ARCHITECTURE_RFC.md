@@ -376,6 +376,10 @@ flowchart TD
 | **X4** | **CUDA Graph 采集成本** | 评估 graph 级 activity 记录（如 `CUPTI_ACTIVITY_KIND_GRAPH_TRACE`，待验证可用版本）作为 replay 稳态的低成本模式，按需切换逐 kernel 记录 |
 | **X5** | **ROCm**（远期） | 采集层抽象为后端接口，预留 rocprofiler-sdk 适配 |
 
+#### 横切进展（2026-12-07）
+- **X3 已完成**：实测发现 `torch.profiler`（CUDA activity）在采集期间会重新注册 CUPTI activity 回调。结果是 trainxray 整次运行的 kernel 记录全部丢失（0/101），Kineto 自己也拿不到 GPU 事件。现在注入的 guard 会去掉 profiler 会话中的 CUDA activity（CPU 部分保留），并记录调用位置；可以用 `TRAINXRAY_ALLOW_KINETO_CUDA=1` 让位给 torch.profiler。另外检测到外部 `CUDA_INJECTION64_PATH`（如 Nsight）时拒绝启动。
+
+
 ---
 
 ## 5. 里程碑与依赖

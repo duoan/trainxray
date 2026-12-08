@@ -342,6 +342,12 @@ def capture(
         raise FileExistsError(f"Capture output already exists: {output}")
     if os.environ.get("CUDA_INJECTION64_PATH"):
         raise ValueError("Unset CUDA_INJECTION64_PATH before starting a new collector.")
+    foreign = os.environ.get("CUDA_INJECTION64_PATH")
+    if foreign and "trainxray" not in Path(foreign).name:
+        raise RuntimeError(
+            f"Another CUDA injection is active (CUDA_INJECTION64_PATH={foreign}, e.g. Nsight "
+            "Systems). CUPTI allows one subscriber per process; run trainxray outside it."
+        )
     library = build_collector(sdk)
     torchseq, torchseq_reason = build_torchseq() if launch_stacks else (None, "")
     output.mkdir(parents=True, exist_ok=False)
@@ -369,17 +375,19 @@ def capture(
         env["TRAINXRAY_MARKERS"] = "1"
     if static_provenance:
         env["TRAINXRAY_STATIC_PROVENANCE"] = "1"
-    if auto_steps or static_provenance:
-        package_root = Path(__file__).resolve().parent
-        env["PYTHONPATH"] = os.pathsep.join(
-            part
-            for part in (
-                str(package_root / "_autoinject"),
-                str(package_root.parent),  # keep trainxray importable in the target
-                env.get("PYTHONPATH", ""),
-            )
-            if part
+    # Always guard against torch.profiler taking over CUPTI (RFC X3).
+    env["TRAINXRAY_GUARD_PROFILER"] = "1"
+    # sitecustomize: step detection, provenance, profiler guard
+    package_root = Path(__file__).resolve().parent
+    env["PYTHONPATH"] = os.pathsep.join(
+        part
+        for part in (
+            str(package_root / "_autoinject"),
+            str(package_root.parent),  # keep trainxray importable in the target
+            env.get("PYTHONPATH", ""),
         )
+        if part
+    )
     agent_process = None
     agent_info: dict[str, Any] = {}
     if agent == "auto":

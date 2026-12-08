@@ -634,6 +634,15 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
                 episode["device_condition"] = device_condition(
                     device_rows, span[0], span[1]
                 )
+    from trainxray.conflicts import read_conflicts
+
+    conflicts = read_conflicts(capture_dir)
+    if conflicts:
+        summary["conflicts"] = conflicts[:50]
+        if any(c["kind"] == "kineto_cuda_allowed" for c in conflicts):
+            summary["health_issues"].append(
+                "torch.profiler CUDA tracing ran during capture: CUPTI records lost while it ran"
+            )
     launch_data: dict[str, Any] = {}
     summary["launch_stacks"] = export_launch_profile(
         capture_dir, events, bool(manifest.get("launch_stacks", False)), launch_data

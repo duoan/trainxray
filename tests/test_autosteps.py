@@ -215,3 +215,41 @@ def test_gpu_auto_steps_detect_stall_without_code_changes(tmp_path):
     assert stalled["is_straggler"]
     assert max(stalled["phases"], key=stalled["phases"].get) == "data"
     assert stalled["phases"]["data"] > 70
+
+
+GUARD_SCRIPT = r"""
+import torch
+from torch.profiler import profile, ProfilerActivity
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
+    torch.ones(4).sum()
+print(sorted(a.name for a in p.profiler.kineto_activities))
+"""
+
+
+def test_profiler_guard_strips_cuda_activity(tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable: Kineto would not request CUDA activity")
+    script = tmp_path / "prof.py"
+    script.write_text(GUARD_SCRIPT)
+    env = {
+        **os.environ,
+        "TRAINXRAY_GUARD_PROFILER": "1",
+        "TRAINXRAY_DIR": str(tmp_path),
+        "PYTHONPATH": os.pathsep.join(
+            [str(ROOT / "src/trainxray/_autoinject"), str(ROOT / "src")]
+        ),
+    }
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines()[-1] == "['CPU']"  # only CUDA was removed
+    assert "CUDA activity disabled" in result.stderr
+    (conflicts,) = list(tmp_path.glob("conflicts-*.jsonl"))
+    assert (
+        json.loads(conflicts.read_text().splitlines()[0])["kind"]
+        == "kineto_cuda_disabled"
+    )
