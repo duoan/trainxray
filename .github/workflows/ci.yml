@@ -19,7 +19,7 @@ jobs:
         run: |
           uv venv
           uv pip install --index-url https://download.pytorch.org/whl/cpu torch
-          uv pip install -e . pytest ruff
+          uv pip install -e . pytest ruff trackio wandb
       - name: Lint
         run: uv run --no-sync ruff check src tests examples benchmarks
       - name: Unit tests

@@ -341,6 +341,11 @@ def capture(
         raise ValueError(
             "--launch-stacks needs full kernel records; it is not yet supported with --flight."
         )
+    if graph_trace and (launch_stacks or provenance):
+        raise ValueError(
+            "--graph-trace records graphs, not kernel nodes; it cannot be combined "
+            "with --launch-stacks or --provenance."
+        )
     output = output.resolve()
     if output.exists():
         raise FileExistsError(f"Capture output already exists: {output}")
@@ -405,11 +410,6 @@ def capture(
                 env["NCCL_PROFILER_PLUGIN"] = str(plugin)
                 nccl_plugin["library"] = str(plugin)
     if graph_trace:
-        if launch_stacks or provenance:
-            raise ValueError(
-                "--graph-trace records graphs, not kernel nodes; it cannot be combined "
-                "with --launch-stacks or --provenance."
-            )
         env["TRAINXRAY_GRAPH_TRACE"] = "1"
     # Always guard against torch.profiler taking over CUPTI (RFC X3).
     env["TRAINXRAY_GUARD_PROFILER"] = "1"
