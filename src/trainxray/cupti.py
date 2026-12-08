@@ -302,6 +302,7 @@ def capture(
     static_provenance: bool = True,
     device_metrics: bool = True,
     device_period_ms: int = 100,
+    memory: bool = False,
 ) -> int:
     """Run one process with environment-only injection and validate its capture."""
     if operators and provenance:
@@ -375,6 +376,8 @@ def capture(
         env["TRAINXRAY_MARKERS"] = "1"
     if static_provenance:
         env["TRAINXRAY_STATIC_PROVENANCE"] = "1"
+    if memory:
+        env["TRAINXRAY_MEMORY"] = "1"
     # Always guard against torch.profiler taking over CUPTI (RFC X3).
     env["TRAINXRAY_GUARD_PROFILER"] = "1"
     # sitecustomize: step detection, provenance, profiler guard
@@ -431,6 +434,7 @@ def capture(
         "agent": agent_info or None,
         "auto_steps": auto_steps,
         "static_provenance": static_provenance,
+        "memory": memory,
         "device_metrics_period_ms": device_period_ms if device_metrics else None,
         "launcher": launcher,
         "provenance_schema_version": 2 if provenance else None,
@@ -713,6 +717,12 @@ def main() -> None:
     )
     run.add_argument("--device-period-ms", type=int, default=100)
     run.add_argument(
+        "--memory",
+        action="store_true",
+        help="Record CUDA caching-allocator history; snapshot at exit and on OOM (peak, "
+        "fragmentation, allocation sites at the peak)",
+    )
+    run.add_argument(
         "--agent",
         default=None,
         metavar="auto|SOCKET",
@@ -807,6 +817,7 @@ def main() -> None:
                     static_provenance=args.static_provenance,
                     device_metrics=args.device_metrics,
                     device_period_ms=args.device_period_ms,
+                    memory=args.memory,
                 )
             )
         elif args.action == "publish":

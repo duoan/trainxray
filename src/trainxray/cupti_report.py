@@ -634,6 +634,12 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
                 episode["device_condition"] = device_condition(
                     device_rows, span[0], span[1]
                 )
+    if any(capture_dir.glob("memory-*.pickle")):
+        from trainxray.memory import summarize_memory
+
+        memory_issues: list[str] = []
+        summary["memory"] = summarize_memory(capture_dir, memory_issues)
+        summary["health_issues"].extend(memory_issues)
     from trainxray.conflicts import read_conflicts
 
     conflicts = read_conflicts(capture_dir)

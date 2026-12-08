@@ -377,6 +377,7 @@ flowchart TD
 | **X5** | **ROCm**（远期） | 采集层抽象为后端接口，预留 rocprofiler-sdk 适配 |
 
 #### 横切进展（2026-12-07）
+- **X2 已完成**（`--memory`，opt-in）：通过注入开启 allocator history（只记 Python 栈，有界环），在退出时和 OOM 发生的瞬间（OOM observer）各存一份快照。报告从快照末态反向重建分配曲线（环被截断也能得到正确的绝对值），给出峰值、碎片、峰值时刻按代码行聚合的存活分配，以及 OOM 的请求大小和调用点。step 耗时开销无变化，RSS 增加 6–29 MB。
 - **X3 已完成**：实测发现 `torch.profiler`（CUDA activity）在采集期间会重新注册 CUPTI activity 回调。结果是 trainxray 整次运行的 kernel 记录全部丢失（0/101），Kineto 自己也拿不到 GPU 事件。现在注入的 guard 会去掉 profiler 会话中的 CUDA activity（CPU 部分保留），并记录调用位置；可以用 `TRAINXRAY_ALLOW_KINETO_CUDA=1` 让位给 torch.profiler。另外检测到外部 `CUDA_INJECTION64_PATH`（如 Nsight）时拒绝启动。
 
 

@@ -248,6 +248,10 @@ def after_import(name: str, callback: Any) -> None:
 def install_on_torch_import() -> None:
     if os.environ.get("TRAINXRAY_AUTO_STEPS") == "1":
         after_import("torch", install)
+    if os.environ.get("TRAINXRAY_MEMORY") == "1":
+        from trainxray.memory import install as install_memory
+
+        after_import("torch", lambda _torch: install_memory())
     if os.environ.get("TRAINXRAY_GUARD_PROFILER") == "1":
         from trainxray.conflicts import install as install_guard
 

@@ -72,6 +72,7 @@ CONFIGS = {
     # Step semantics: manual TrainingTimeline vs zero-code detection.
     "flight-manual-steps": ["--flight", "--layers", "--cpu-rate", "10"],
     "flight-auto-steps": ["--flight", "--auto-steps"],
+    "memory": ["--memory"],
 }
 
 # Extra workload arguments per config (the example's manual timeline is a

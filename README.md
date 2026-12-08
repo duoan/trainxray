@@ -269,6 +269,17 @@ uv run trainxray capture --flight --auto-steps -- python examples/plain_train.py
 
 `examples/plain_train.py` has no trainxray code. All 60 steps are found, and the injected 80 ms stall at step 40 lands in `data` (80.9 ms) and is flagged as a straggler. On the compiled Transformer example, run with `--no-timeline`, the median steady-state step is 9.360 ms auto vs 9.291 ms manual (0.7% apart), with 0 recompiles. Overhead is within noise of plain flight mode (`benchmarks/results/rtx5070ti-auto-steps.json`): compiled +0.81% vs +0.87%, eager +1.19% vs +1.19%. Phase durations are host-side spans, so time spent blocked on a full CUDA launch queue lands in whichever phase hits it. Use GPU markers or kernel layers for device-side phase cost.
 
+### Memory: peak, fragmentation, allocation sites, OOM snapshot (`--memory`)
+
+`--memory` turns on PyTorch's caching-allocator history in the target with no code changes (Python stacks, bounded ring). It writes a snapshot at exit and, through the allocator's OOM observer, at the moment of an out-of-memory error, before the exception unwinds. `summary.json["memory"]` reconstructs:
+- the allocated-bytes timeline, walking backwards from the final segment state so a truncated ring still gives absolute levels;
+- the peak, reserved minus allocated at the peak (fragmentation), and the live allocations at the peak by user source line;
+- each OOM's requested size and call site.
+
+The snapshots are PyTorch's own format, so they also open in `pytorch.org/memory_viz`.
+
+Example: a script that grows 1 GiB tensors until OOM. The OOM snapshot shows a peak of 14,528 MB, 14,336 MB of it from `oom.py:4 (grow)`, and the failed 1,024 MB request at the same line. Cost (`benchmarks/results/rtx5070ti-memory.json`, n=5): step time unchanged (compiled +0.88% vs +0.87% for CUPTI alone, eager +1.21% vs +1.22%), plus 6–29 MB RSS for the history ring.
+
 ### `torch.profiler` under capture (CUPTI single-subscriber guard)
 
 CUPTI allows one activity-buffer owner per process. If a script starts `torch.profiler` with CUDA activity during a capture, Kineto re-registers the CUPTI callbacks. Measured without the guard: trainxray lost **every** kernel record of the run (0 of 101), and Kineto also got 0 GPU events. The injected guard removes the CUDA activity from profiler sessions (CPU profiling continues), warns once, and records the call site in `summary.json["conflicts"]`. Set `TRAINXRAY_ALLOW_KINETO_CUDA=1` to let `torch.profiler` take over instead; the capture is then flagged. `capture` refuses to start inside another CUDA injection such as Nsight Systems.
