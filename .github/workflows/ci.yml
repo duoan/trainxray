@@ -23,7 +23,7 @@ jobs:
       - name: Lint
         run: uv run --no-sync ruff check src tests examples benchmarks
       - name: Unit tests
-        run: uv run --no-sync pytest -q
+        run: uv run --no-sync pytest -q -rs
       - name: Overhead gate (committed results)
         run: uv run --no-sync python benchmarks/gate.py benchmarks/results/*.json
 
