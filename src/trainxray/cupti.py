@@ -304,6 +304,7 @@ def capture(
     device_period_ms: int = 100,
     memory: bool = False,
     graph_trace: bool = False,
+    cpu_backend: str = "auto",
 ) -> int:
     """Run one process with environment-only injection and validate its capture."""
     if operators and provenance:
@@ -444,6 +445,7 @@ def capture(
         "static_provenance": static_provenance,
         "memory": memory,
         "graph_trace": graph_trace,
+        "cpu_backend": None,
         "device_metrics_period_ms": device_period_ms if device_metrics else None,
         "launcher": launcher,
         "provenance_schema_version": 2 if provenance else None,
@@ -490,6 +492,9 @@ def capture(
         )
         if layers and mode != "flight":
             from trainxray.cpu import CpuSampler
+            from trainxray.cpu_backend import select_cpu_backend
+
+            manifest["cpu_backend"] = select_cpu_backend(cpu_backend)
 
             sampler = CpuSampler(process.pid, output, rate=cpu_rate).start()
         manifest["target_pid"] = process.pid
@@ -726,6 +731,13 @@ def main() -> None:
     )
     run.add_argument("--device-period-ms", type=int, default=100)
     run.add_argument(
+        "--cpu-backend",
+        choices=["auto", "pysample", "ebpf"],
+        default="auto",
+        help="CPU stack backend for --layers: ebpf (OpenTelemetry eBPF profiler; needs "
+        "CAP_BPF+CAP_PERFMON) or pysample; auto picks ebpf only when every requirement holds",
+    )
+    run.add_argument(
         "--graph-trace",
         action="store_true",
         help="Record one span per CUDA Graph launch instead of per kernel node "
@@ -834,6 +846,7 @@ def main() -> None:
                     device_period_ms=args.device_period_ms,
                     memory=args.memory,
                     graph_trace=args.graph_trace,
+                    cpu_backend=args.cpu_backend,
                 )
             )
         elif args.action == "publish":

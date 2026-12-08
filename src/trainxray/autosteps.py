@@ -74,6 +74,10 @@ class AutoSteps:
         return self.timeline
 
     def _begin_step(self, first_phase: str) -> None:
+        if self.step == 0:
+            from trainxray.parallel import write_coordinates
+
+            write_coordinates()
         timeline = self._ensure_timeline()
         timeline.begin_step(self.step)
         timeline.phase(first_phase)
@@ -248,6 +252,9 @@ def after_import(name: str, callback: Any) -> None:
 def install_on_torch_import() -> None:
     if os.environ.get("TRAINXRAY_AUTO_STEPS") == "1":
         after_import("torch", install)
+        from trainxray.parallel import install as install_parallel
+
+        after_import("torch", lambda _torch: install_parallel())
     if os.environ.get("TRAINXRAY_MEMORY") == "1":
         from trainxray.memory import install as install_memory
 

@@ -217,7 +217,10 @@ flowchart TD
   - phase 时长是 host 侧区间，CUDA 队列满时的阻塞会落在恰好撞上的 phase。
   - 已查明：benchmark 中 compiled 模式 auto-steps 端到端 6.1 s vs flight 3.9 s，差值来自 step 语义触发的 baseline flight dump 及其导出，并非 hook 开销；单独复现时两者都是 4.1 s。
   - HF Trainer 未验证（环境未安装 transformers）。
-  - 设计 4（多 stream 标记）与 5（框架并行坐标）未做。
+  - 设计 4 / 5 已补齐（2026-12-07，P1 第二部分）：
+    - 多 stream：GPU step 区间改为“本 step 起始 marker 到下一 step 起始 marker”，side-stream（NCCL、拷贝）超出 end marker 的工作也计入，不重复计数。
+    - 并行坐标：零代码 hook `DeviceMesh.__init__`，在创建时读取坐标（mesh 常是临时对象，最初用 weakref 时取到空值，因此改为创建时读取），首个 step 写 `parallel-PID.json`，诊断里显示为 `culprit rank 2 (dp=1, tp=0)`。
+    - 未覆盖：Megatron `parallel_state` / DeepSpeed，环境未安装。
 
 ---
 
@@ -363,6 +366,10 @@ flowchart TD
 
 #### 验收
 - 有权限节点上捕获 off-CPU IO 阻塞与 native 帧；无权限时 `auto` 静默回退且健康账本标注 `backend="pysample"`。
+
+#### 进展（2026-12-07）
+- 已实现能力探测与选择：`--cpu-backend auto|pysample|ebpf`，检查 CAP_BPF+CAP_PERFMON / root、`perf_event_paranoid` 和 OTel profiler 可执行文件。`auto` 不满足条件时回退到 pysample，并把每个缺失项写入 `summary.json["cpu_backend"]`；显式 `ebpf` 不满足时直接报错，绝不静默回退。
+- 未完成：eBPF profiler 的运行与样本合并（按 tid + 时间关联 step / phase / rank）。本机 `perf_event_paranoid=4` 且无 capability，无法验证，因此不提交未经验证的 runner；当前 `auto` 一律解析为 pysample 并说明原因。
 
 ---
 

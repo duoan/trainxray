@@ -99,6 +99,9 @@ def _robust_z(values: dict[Any, float]) -> dict[Any, float]:
 
 
 def rank_identities(capture_dir: Path) -> dict[int, dict[str, Any]]:
+    from trainxray.parallel import read_coordinates
+
+    parallel = read_coordinates(capture_dir)
     ranks: dict[int, dict[str, Any]] = {}
     for path in sorted(capture_dir.glob("status-*.json")):
         try:
@@ -109,6 +112,7 @@ def rank_identities(capture_dir: Path) -> dict[int, dict[str, Any]]:
         identity = status.get("identity") or {}
         rank_text = str(identity.get("rank") or "")
         ranks[pid] = {
+            "coords": parallel.get(pid, {}),
             "pid": pid,
             "host": identity.get("host") or "",
             "rank": int(rank_text) if rank_text.isdigit() else None,
@@ -176,10 +180,19 @@ def attach_gpu_usage(
         starts = [e[0] for e in events]
         import bisect
 
-        for row in rows.values():
+        ordered = sorted(rows.items())
+        for position, (_, row) in enumerate(ordered):
             if "gpu_start_ns" not in row:
                 continue
             lo, hi = row["gpu_start_ns"], row["gpu_end_ns"]
+            # Markers sit on the current stream; side-stream work (NCCL,
+            # copies) may run past the step's end marker. Extend to the next
+            # step's start marker so every stream's work counts once.
+            following = (
+                ordered[position + 1][1] if position + 1 < len(ordered) else None
+            )
+            if following is not None and following.get("gpu_start_ns", 0) > hi:
+                hi = following["gpu_start_ns"]
             compute: list[tuple[int, int]] = []
             comm: list[tuple[int, int]] = []
             index = max(0, bisect.bisect_left(starts, lo) - 64)
@@ -631,8 +644,17 @@ def render_text(result: dict[str, Any]) -> str:
             f"  L2 {ep['l2']['verdict']}; compute balance {ep['l2'].get('compute_balance')}"
         )
         for c in ep["l2"].get("culprits", [])[:3]:
+            coords = (result.get("identities", {}).get(c["rank"]) or {}).get(
+                "coords"
+            ) or {}
+            where = (
+                (" (" + ", ".join(f"{k}={v}" for k, v in coords.items()) + ")")
+                if coords
+                else ""
+            )
             lines.append(
-                f"     culprit rank {c['rank']}: {c['cause']} +{c['excess_ms']:.1f} ms/step (z={c['z']:.1f})"
+                f"     culprit rank {c['rank']}{where}: {c['cause']} "
+                f"+{c['excess_ms']:.1f} ms/step (z={c['z']:.1f})"
             )
         if ep["l2"].get("waiting_ranks"):
             lines.append(f"     waiting ranks {ep['l2']['waiting_ranks']}")

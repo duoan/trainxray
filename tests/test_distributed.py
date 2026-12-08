@@ -173,3 +173,56 @@ def test_gpu_torchrun_four_ranks_localizes_compute_fault(tmp_path):
     assert hit and hit[0]["l2"]["culprits"][0]["rank"] == 1
     assert hit[0]["l2"]["culprits"][0]["cause"] == "compute"
     assert (output / "distributed.html").exists()
+
+
+def test_parallel_coordinates_recorded_at_mesh_creation(tmp_path, monkeypatch):
+    from trainxray import parallel
+
+    class Shape:
+        shape = (2, 2)
+
+    class FakeMesh:
+        mesh_dim_names = ("dp", "tp")
+        mesh = Shape()
+
+        def get_coordinate(self):
+            return [1, 0]
+
+    monkeypatch.setattr(parallel, "_coords", {})
+    monkeypatch.setattr(parallel, "_sizes", {})
+    monkeypatch.setattr(parallel, "_written", False)
+    parallel._record_mesh(FakeMesh())
+    assert parallel.coordinates() == {
+        "coords": {"dp": 1, "tp": 0},
+        "sizes": {"dp": 2, "tp": 2},
+    }
+    monkeypatch.setenv("TRAINXRAY_DIR", str(tmp_path))
+    parallel.write_coordinates()
+    (path,) = tmp_path.glob("parallel-*.json")
+    assert parallel.read_coordinates(tmp_path) == {
+        int(path.stem.split("-")[1]): {"dp": 1, "tp": 0}
+    }
+
+
+def test_culprit_rendered_with_coordinates():
+    rows, kernels, ids = synthetic(culprit=3)
+    ids[1003]["coords"] = {"dp": 1, "tp": 1}
+    assert "culprit rank 3 (dp=1, tp=1): compute" in render_text(
+        diagnose(rows, kernels, ids)
+    )
+
+
+def test_side_stream_work_past_end_marker_counts():
+    rows, kernels, ids = synthetic(ranks=2, episode=range(0))
+    pid = 1000
+    row = rows[pid][5]
+    row["gpu_end_ns"] -= 3 * MS  # end marker before the NCCL kernel finishes
+    result = diagnose(rows, kernels, ids)
+    assert result["present"]
+    from trainxray.distributed import attach_gpu_usage
+
+    steps = {0: rows[pid]}
+    attach_gpu_usage(steps, {0: kernels[pid]})
+    assert steps[0][5]["comm_ms"] == pytest.approx(
+        2.0
+    )  # whole all-reduce still counted

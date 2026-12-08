@@ -45,6 +45,11 @@ def main() -> None:
         "--slow-kind", choices=["compute", "data", "comm"], default="compute"
     )
     parser.add_argument("--slow-ms", type=float, default=50.0)
+    parser.add_argument(
+        "--mesh",
+        default=None,
+        help="Also build a named DeviceMesh, e.g. 2x2 -> (dp, tp), to show coordinates",
+    )
     args = parser.parse_args()
 
     rank, local_rank = int(os.environ["RANK"]), int(os.environ["LOCAL_RANK"])
@@ -53,6 +58,11 @@ def main() -> None:
     device = torch.device("cuda", local_rank % torch.cuda.device_count())
     torch.cuda.set_device(device)
     dist.init_process_group("nccl" if own_gpu else "gloo")
+    if args.mesh:
+        from torch.distributed.device_mesh import init_device_mesh
+
+        shape = tuple(int(n) for n in args.mesh.split("x"))
+        init_device_mesh("cuda", shape, mesh_dim_names=("dp", "tp", "pp")[: len(shape)])
     first, _, last = args.slow_steps.partition(":")
     slow_steps = range(int(first), int(last))
 

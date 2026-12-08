@@ -269,6 +269,10 @@ uv run trainxray capture --flight --auto-steps -- python examples/plain_train.py
 
 `examples/plain_train.py` has no trainxray code. All 60 steps are found, and the injected 80 ms stall at step 40 lands in `data` (80.9 ms) and is flagged as a straggler. On the compiled Transformer example, run with `--no-timeline`, the median steady-state step is 9.360 ms auto vs 9.291 ms manual (0.7% apart), with 0 recompiles. Overhead is within noise of plain flight mode (`benchmarks/results/rtx5070ti-auto-steps.json`): compiled +0.81% vs +0.87%, eager +1.19% vs +1.19%. Phase durations are host-side spans, so time spent blocked on a full CUDA launch queue lands in whichever phase hits it. Use GPU markers or kernel layers for device-side phase cost.
 
+### CPU backend selection (`--cpu-backend auto|pysample|ebpf`)
+
+For native frames (libtorch, libcudart, NCCL) and off-CPU time, trainxray integrates the OpenTelemetry eBPF profiler rather than building its own. `auto` selects eBPF only when `CAP_BPF`+`CAP_PERFMON` (or root), a permissive `perf_event_paranoid` and the profiler binary are all present. Otherwise it uses the Python sampler and records each missing requirement in `summary.json["cpu_backend"]`. An explicit `--cpu-backend ebpf` fails rather than falling back. Running the eBPF profiler itself is not wired yet: it couldn't be validated on the development host (`perf_event_paranoid=4`, no capabilities), so today `auto` always resolves to `pysample`, and says why.
+
 ### CUDA Graph trace mode (`--graph-trace`)
 
 For workloads that replay CUDA Graphs (`torch.compile` with cudagraph trees, `mode="reduce-overhead"`), `--graph-trace` enables CUPTI's graph-level activity. Each graph launch becomes one `cudaGraph#<id>` span instead of one record per kernel node, and stats, kernel windows and flamegraphs work on those spans unchanged. On the compiled Transformer, 15,163 in-graph kernel records become 118 graph spans and total records halve. Overhead (`benchmarks/results/rtx5070ti-graph-trace.json`, n=5) drops from **+0.89% to +0.11%**, and end-to-end time from 9.0 s to 5.3 s. The trade-off is that kernels inside graphs aren't itemized, so it can't be combined with `--launch-stacks` or `--provenance`. Use it as the always-on mode, and switch to per-kernel records when you need to look inside a graph.
@@ -332,6 +336,8 @@ Real 4-rank DDP runs (`examples/ddp_train.py`, gloo, all 4 ranks sharing one GPU
 | rank 1: 50 ms input stall | `rank 1 input slow; others wait on it`: +50.6 ms; compute balanced |
 | all ranks: 50 ms in the all-reduce hook | `synchronized slowdown with no rank-local cause`: no culprit |
 | rank 1: +20 ms compute from step 30 on | `persistent` episode from step 30 (L1 change point 19.5 → 37.3 ms), culprit rank 1 |
+
+Parallel coordinates come from a zero-code hook on `DeviceMesh` (FSDP2, TP, HSDP all build on it). Each rank records its named coordinates when a mesh is created, and culprits are reported as, for example, `culprit rank 2 (dp=1, tp=0): compute +38.1 ms/step` (`examples/ddp_train.py --mesh 2x2`). GPU step spans run from one step-start marker to the next, so side-stream work (NCCL, copies) that ends after a step's end marker is still counted.
 
 Separate host directories (one capture per host) merge with `trainxray diagnose host-a/ host-b/ --html report.html`. Synthetic tests cover the NCCL case (waiting ranks show communication-kernel excess). Real NCCL needs one GPU per rank, which this single-GPU machine can't run. Collective-level wait/transfer splitting (the NCCL profiler plugin) is still on the roadmap.
 
