@@ -397,6 +397,11 @@ flowchart TD
 | **X5** | **ROCm**（远期） | 采集层抽象为后端接口，预留 rocprofiler-sdk 适配 |
 
 #### 横切进展（2026-12-07）
+- **X1 CI 门槛（2026-12-08）**：
+  - **门槛：** `benchmarks/gate.py` 加 `benchmarks/budgets.json`，按 RFC 验收值检查均值开销，只有统计显著的回归（95% CI 下界超预算）才失败，均值超预算只警告。
+  - **CI：** `.github/workflows/ci.yml` 包含 CPU 托管 job（lint、单测、NCCL 插件 ASan 回放、对已提交结果过门槛）和可选的 self-hosted GPU job（slow 套件、新跑 benchmark 后过门槛）。
+  - **发现的问题：** 门槛首次运行就查出一项真实超标：compiled 下手写 `TrainingTimeline` marker 为 +1.15% ± 0.07。它属于 opt-in 埋点，单独给 1.3% 预算并写明理由；零代码 auto-steps 为 +0.89%。
+  - **仍缺：** 矩阵中 1B / 多卡 7B 规模没有硬件，未覆盖；hosted CI 也尚未在 GitHub 上实际跑过。
 - **X4 已完成**（`--graph-trace`）：启用 `CUPTI_ACTIVITY_KIND_GRAPH_TRACE`（CUPTI 13 可用），每次 graph launch 产出一条 span，复用现有 kernel 管线。编译态 Transformer 上 15,163 条图内 kernel 记录合并为 118 条 graph span，开销从 +0.89% 降到 **+0.11%**（n=5），端到端 9.0 s → 5.3 s。代价是图内 kernel 不再逐条展开，因此与 launch-stacks / provenance 互斥。适合作为常驻模式，需要深入时再切回逐 kernel 记录。
 - **X2 已完成**（`--memory`，opt-in）：通过注入开启 allocator history（只记 Python 栈，有界环），在退出时和 OOM 发生的瞬间（OOM observer）各存一份快照。报告从快照末态反向重建分配曲线（环被截断也能得到正确的绝对值），给出峰值、碎片、峰值时刻按代码行聚合的存活分配，以及 OOM 的请求大小和调用点。step 耗时开销无变化，RSS 增加 6–29 MB。
 - **X3 已完成**：实测发现 `torch.profiler`（CUDA activity）在采集期间会重新注册 CUPTI activity 回调。结果是 trainxray 整次运行的 kernel 记录全部丢失（0/101），Kineto 自己也拿不到 GPU 事件。现在注入的 guard 会去掉 profiler 会话中的 CUDA activity（CPU 部分保留），并记录调用位置；可以用 `TRAINXRAY_ALLOW_KINETO_CUDA=1` 让位给 torch.profiler。另外检测到外部 `CUDA_INJECTION64_PATH`（如 Nsight）时拒绝启动。

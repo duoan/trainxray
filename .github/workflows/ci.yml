@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # CPU-only hosted runner: lint, unit tests (GPU tests are marked slow and
+    # skip without CUDA), the NCCL plugin ASan replay, and the overhead gate
+    # over the committed benchmark results.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.10"
+      - name: Install (CPU torch)
+        run: |
+          uv venv
+          uv pip install --index-url https://download.pytorch.org/whl/cpu torch
+          uv pip install -e . pytest ruff
+      - name: Lint
+        run: uv run --no-sync ruff check src tests examples benchmarks
+      - name: Unit tests
+        run: uv run --no-sync pytest -q
+      - name: Overhead gate (committed results)
+        run: uv run --no-sync python benchmarks/gate.py benchmarks/results/*.json
+
+  gpu:
+    # Self-hosted CUDA runner (label: gpu). Runs the GPU integration suite and
+    # a fresh overhead benchmark, then gates it against benchmarks/budgets.json.
+    if: github.event_name == 'push' && vars.TRAINXRAY_GPU_RUNNER == 'true'
+    runs-on: [self-hosted, gpu]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - name: GPU integration tests
+        run: uv run pytest -q -m slow
+      - name: Overhead benchmark
+        run: uv run python benchmarks/overhead.py --repeats 5 --modes compiled eager --configs cupti flight flight-agent --out bench.json
+      - name: Overhead gate
+        run: uv run python benchmarks/gate.py bench.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: overhead-benchmark
+          path: bench.json

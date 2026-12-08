@@ -424,6 +424,17 @@ In the contention demo, the anomaly-triggered dump (100k events, 2.2 s) fully co
 
 </details>
 
+## Overhead budgets and CI
+
+Every overhead number in this README comes from `benchmarks/overhead.py`: independent processes, alternating configs, n=5, with means and 95% CIs. Results are committed under `benchmarks/results/`. `benchmarks/gate.py` checks a result against `benchmarks/budgets.json`, the RFC acceptance bounds on mean overhead (compiled ≤1.0%, eager ≤1.5%, RSS ≤40 MB, graph-trace ≤0.5%). A config fails only when the regression is statistically significant (its lower 95% bound is over budget) and warns when just the mean is.
+
+The single exception is `flight-manual-steps`: hand-written `TrainingTimeline` markers in compiled mode measure +1.15% ± 0.07. It gets its own 1.3% budget because it's opt-in instrumentation; zero-code `--auto-steps` measures +0.89%.
+
+`.github/workflows/ci.yml` runs two jobs:
+
+- **Hosted CPU job:** lint, unit tests, the NCCL plugin ASan replay, and the gate over the committed results.
+- **Optional self-hosted `gpu` job:** the GPU integration suite plus a fresh benchmark gated against the budgets. It's enabled with the repository variable `TRAINXRAY_GPU_RUNNER=true`.
+
 ## Documentation
 
 - [docs/CUPTI.md](docs/CUPTI.md): Native CUPTI collector architecture, flight recorder mode, clock calibration, health checks, and overhead numbers.
