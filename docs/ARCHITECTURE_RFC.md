@@ -290,7 +290,14 @@ flowchart TD
   - L4：bubble 比例、通信/计算重叠率、critical-rank 估计。
 - **实测**（4 rank DDP，gloo，共享单卡）：计算、输入、全员通信、持续退化四类故障全部判定正确（见 README 表）。flight 模式（无 GPU 边界）也能定位 input culprit，此时措辞会明确“无法区分通信与共享资源”。另外 `trainxray diagnose` 支持多目录（多 host）合并。
 - **未完成**：
-  - NCCL profiler plugin（设计 3）与跨 host 时钟 all_gather 校准（设计 2 高精度路径）。
+  - 跨 host 时钟 all_gather 校准（设计 2 高精度路径）。
+  - 设计 3 已实现（2026-12-08，`--nccl`）：
+    - **实现：** 自研 NCCL profiler 插件（ABI v5），只 vendored NVIDIA/nccl v2.30.7 的 Apache-2.0 头文件，不链接 NCCL。逐 op 记录 func / bytes / algo / proto / channels / seq、host 起止与入队时间，以及 kernel channel 的 GPU timer。
+    - **对端等待：** 按 (comm, seq) 对齐各 rank 的到达时间，给出最晚到达的 rank（所有人在等它）。
+    - **生命周期：** 参照官方示例，collective 的 stop 仅表示已入队，子事件稍后才到。最初的 refcount 设计会让子事件访问已释放的父对象，因此改为固定 slot ring，finalize 前不释放；ASan/UBSan 回放测试覆盖这一调用顺序。
+    - **开销：** 每个 collective（8 channel）0.74 µs。
+    - **验证范围：** 真实 NCCL 2.30.7 上已验证插件加载和 send/recv 端到端记录。单卡环境下 NCCL 会短路单 rank collective，也不允许两个 rank 共用一张卡，因此 collective / kernelCh 计时和到达顺序只有合成测试覆盖。
+    - **未做：** proxy / net 事件拆分（“等待对端 vs 实际传输”的网络层细分）。
   - 真实 NCCL 多卡验证：单卡上 NCCL 不允许多个 rank 共用一张卡，只能用合成数据测试。
   - L4 的 wait-for 关键路径重构依赖 plugin，目前用“每 step 计算最多的 rank”近似。
 - 已知问题：4 rank 全量导出约 15 s，属于 P0-b 原生导出的范围。

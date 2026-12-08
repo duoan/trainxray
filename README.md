@@ -339,7 +339,26 @@ Real 4-rank DDP runs (`examples/ddp_train.py`, gloo, all 4 ranks sharing one GPU
 
 Parallel coordinates come from a zero-code hook on `DeviceMesh` (FSDP2, TP, HSDP all build on it). Each rank records its named coordinates when a mesh is created, and culprits are reported as, for example, `culprit rank 2 (dp=1, tp=0): compute +38.1 ms/step` (`examples/ddp_train.py --mesh 2x2`). GPU step spans run from one step-start marker to the next, so side-stream work (NCCL, copies) that ends after a step's end marker is still counted.
 
-Separate host directories (one capture per host) merge with `trainxray diagnose host-a/ host-b/ --html report.html`. Synthetic tests cover the NCCL case (waiting ranks show communication-kernel excess). Real NCCL needs one GPU per rank, which this single-GPU machine can't run. Collective-level wait/transfer splitting (the NCCL profiler plugin) is still on the roadmap.
+Separate host directories (one capture per host) merge with `trainxray diagnose host-a/ host-b/ --html report.html`. Synthetic tests cover the NCCL case (waiting ranks show communication-kernel excess). Real NCCL needs one GPU per rank, which this single-GPU machine can't run. `--nccl` loads trainxray's NCCL profiler plugin (see below).
+
+### NCCL profiler plugin (`--nccl`)
+
+`--nccl` builds a small NCCL profiler plugin (ABI v5, NCCL ≥ 2.26; only Apache-2.0 headers from NVIDIA/nccl v2.30.7 are vendored, and nothing links to NCCL) and loads it with `NCCL_PROFILER_PLUGIN`. An `NCCL_PROFILER_PLUGIN` you set yourself is left alone, and the summary records that.
+
+For every collective and point-to-point op, NCCL reports its own view to the plugin: function, element count and datatype, algorithm, protocol, channels and sequence number. The plugin adds host start, enqueue and completion times plus the GPU timer span from the kernel channels.
+
+`summary.json["nccl"]` aggregates these per function, algorithm and protocol: median and p95 latency, bytes and bus bandwidth. Collectives with the same communicator and sequence number are the same operation on every rank, so their start times show who arrived last. `trainxray diagnose` prints that as, for example, `rank 2 arrives last most often (everyone waits on it)`.
+
+How it's built and what's been checked:
+
+- **Lifetime model:** it follows NCCL's reference plugin. A collective's `stopEvent` only means "enqueued", and channel children start later. Ops therefore live in a fixed per-communicator slot ring that is never freed before finalize. An AddressSanitizer/UBSan replay of that call order is part of the test suite.
+- **Cost:** 0.74 µs of host time per collective with 8 channels, including the JSONL write.
+- **Validated on real NCCL 2.30.7:**
+  - the plugin loads;
+  - send/recv ops are recorded end to end through `trainxray capture --nccl`.
+- **Not yet validated on hardware:**
+  - collectives and kernel-channel timing: this machine has one GPU, and NCCL short-circuits single-rank collectives and refuses two ranks on one GPU;
+  - arrival order: only covered by synthetic tests.
 
 ### Resident agent with live detection and Prometheus (`--agent`)
 

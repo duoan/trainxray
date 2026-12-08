@@ -305,6 +305,7 @@ def capture(
     memory: bool = False,
     graph_trace: bool = False,
     cpu_backend: str = "auto",
+    nccl: bool = False,
 ) -> int:
     """Run one process with environment-only injection and validate its capture."""
     if operators and provenance:
@@ -380,6 +381,29 @@ def capture(
         env["TRAINXRAY_STATIC_PROVENANCE"] = "1"
     if memory:
         env["TRAINXRAY_MEMORY"] = "1"
+    nccl_plugin: dict[str, Any] = {"enabled": nccl}
+    if nccl:
+        from trainxray.nccl import build_nccl_profiler
+
+        if env.get("NCCL_PROFILER_PLUGIN"):
+            nccl_plugin["skipped"] = (
+                "NCCL_PROFILER_PLUGIN already set: " + env["NCCL_PROFILER_PLUGIN"]
+            )
+            print(
+                f"trainxray: not loading the NCCL profiler plugin; {nccl_plugin['skipped']}",
+                file=sys.stderr,
+            )
+        else:
+            plugin, reason = build_nccl_profiler()
+            if plugin is None:
+                nccl_plugin["skipped"] = reason
+                print(
+                    f"trainxray: NCCL profiler plugin unavailable: {reason}",
+                    file=sys.stderr,
+                )
+            else:
+                env["NCCL_PROFILER_PLUGIN"] = str(plugin)
+                nccl_plugin["library"] = str(plugin)
     if graph_trace:
         if launch_stacks or provenance:
             raise ValueError(
@@ -446,6 +470,7 @@ def capture(
         "memory": memory,
         "graph_trace": graph_trace,
         "cpu_backend": None,
+        "nccl_plugin": nccl_plugin,
         "device_metrics_period_ms": device_period_ms if device_metrics else None,
         "launcher": launcher,
         "provenance_schema_version": 2 if provenance else None,
@@ -731,6 +756,12 @@ def main() -> None:
     )
     run.add_argument("--device-period-ms", type=int, default=100)
     run.add_argument(
+        "--nccl",
+        action="store_true",
+        help="Load trainxray's NCCL profiler plugin: per-collective algorithm/protocol/bytes, "
+        "enqueue-to-completion latency and cross-rank arrival order (who everyone waited for)",
+    )
+    run.add_argument(
         "--cpu-backend",
         choices=["auto", "pysample", "ebpf"],
         default="auto",
@@ -847,6 +878,7 @@ def main() -> None:
                     memory=args.memory,
                     graph_trace=args.graph_trace,
                     cpu_backend=args.cpu_backend,
+                    nccl=args.nccl,
                 )
             )
         elif args.action == "publish":

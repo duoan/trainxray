@@ -640,6 +640,12 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
         memory_issues: list[str] = []
         summary["memory"] = summarize_memory(capture_dir, memory_issues)
         summary["health_issues"].extend(memory_issues)
+    from trainxray.nccl import summarize_nccl
+
+    nccl_summary = summarize_nccl(capture_dir)
+    if nccl_summary["present"] or (manifest.get("nccl_plugin") or {}).get("enabled"):
+        nccl_summary["plugin"] = manifest.get("nccl_plugin")
+        summary["nccl"] = nccl_summary
     if manifest.get("cpu_backend"):
         summary["cpu_backend"] = manifest["cpu_backend"]
     from trainxray.conflicts import read_conflicts

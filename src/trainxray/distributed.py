@@ -621,7 +621,24 @@ def diagnose_capture(
             kernels[event["pid"]].append(
                 (event["start_ns"], event["end_ns"], event["name"])
             )
-    return diagnose(steps, kernels, identities)
+    result = diagnose(steps, kernels, identities)
+    _attach_nccl(result, [capture_dir])
+    return result
+
+
+def _attach_nccl(result: dict[str, Any], directories: list[Path]) -> None:
+    """Cross-rank collective arrival from the NCCL profiler plugin, when loaded."""
+    from trainxray.nccl import arrival_skew, read_nccl
+
+    ops = [
+        row
+        for directory in directories
+        for rows in read_nccl(directory).values()
+        for row in rows
+        if row.get("kind") == "nccl"
+    ]
+    if ops:
+        result["nccl_arrival"] = arrival_skew(ops)
 
 
 def render_text(result: dict[str, Any]) -> str:
@@ -631,6 +648,18 @@ def render_text(result: dict[str, Any]) -> str:
         f"ranks {result['ranks']}  median step ms "
         + ", ".join(f"r{r}={m:.2f}" for r, m in result["median_step_ms"].items() if m)
     ]
+    arrival = result.get("nccl_arrival") or {}
+    if arrival.get("instances"):
+        laggard = arrival.get("laggard_rank")
+        lines.append(
+            f"  NCCL arrival over {arrival['instances']} collectives: median skew "
+            f"{arrival['median_skew_ms']:.2f} ms, p95 {arrival['p95_skew_ms']:.2f} ms"
+            + (
+                f"; rank {laggard} arrives last most often (everyone waits on it)"
+                if laggard is not None
+                else ""
+            )
+        )
     for rank, shift in result["l1"]["change_points"].items():
         lines.append(
             f"  L1 rank {rank}: level shift at step {shift['step']} "
@@ -753,4 +782,6 @@ def diagnose_directories(directories: list[Path]) -> dict[str, Any]:
             kernels_all[offset + pid] = events
         for pid, identity in identities.items():
             identities_all[offset + pid] = {**identity, "capture_dir": str(directory)}
-    return diagnose(steps_all, kernels_all, identities_all)
+    result = diagnose(steps_all, kernels_all, identities_all)
+    _attach_nccl(result, directories)
+    return result

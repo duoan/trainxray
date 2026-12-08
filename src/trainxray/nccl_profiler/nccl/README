@@ -1,0 +1,2 @@
+Vendored unmodified from NVIDIA/nccl v2.30.7-1, plugins/profiler/example/nccl/ (Apache-2.0, see LICENSE.txt).
+Only the plugin ABI headers; no NCCL code is linked.
