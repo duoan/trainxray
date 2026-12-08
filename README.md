@@ -10,7 +10,7 @@ Install with `uv` directly from GitHub:
 uv add "git+https://github.com/duoan/trainxray.git"
 ```
 
-Or with optional integrations:
+Or with optional integrations (`torch`, `trackio`, `wandb`):
 
 ```bash
 uv add "trainxray[all] @ git+https://github.com/duoan/trainxray.git"
@@ -34,7 +34,7 @@ trainxray capture --operators -- python train.py
 trainxray capture --provenance -- python train.py
 ```
 
-The CLI can also be invoked via `python -m trainxray` or `python -m trainxray.cupti`.
+The CLI can also be invoked via `python -m trainxray` or `python -m trainxray.cupti`. When running inside a `uv` project, wrap the outer CLI (`uv run trainxray capture ... -- python train.py`) rather than placing `uv run` after `--`, because `CUDA_INJECTION64_PATH` injects into the immediate target PID and skips launcher children.
 
 ### 2. Inspect in the offline Flamegraph Workbench or Perfetto
 
@@ -45,10 +45,10 @@ trainxray serve trainxray_runs/<capture-dir>
 ```
 
 Each export writes:
-- `timeline.html`: standalone **GPU & CPU Flamegraph Workbench** (GPU Model → Kernel, CPU Python Stacks with GPU idle-gap filter, Host & CUDA API, Step A → B diff, and Timeline views).
+- `timeline.html`: standalone **GPU & CPU Flamegraph Workbench** (GPU Model → Kernel, CPU Python Stacks with GPU idle-gap filter, Host & CUDA API, Step A → B diff, Split, and Timeline views).
 - `trace.pftrace.gz`: compact native Perfetto binary protobuf with explicit track ordering, CPU→GPU launch flow arrows, GPU concurrency counters, and native `PerfSample` CPU callstacks.
 - `trace.json`: Chrome/Perfetto JSON trace.
-- `summary.json`: capture health, GPU busy/gap unions, synchronization wait/overlap, per-kernel p50/p99, and operator/module/compiler attribution.
+- `summary.json`: capture health, GPU busy/gap unions, synchronization wait/overlap, per-kernel p50/p99 + KDE drift, and operator/module/compiler attribution.
 
 ### 3. Re-export or publish metrics
 
@@ -63,26 +63,216 @@ trainxray publish --metrics-backend trackio trainxray_runs/<capture-dir>
 
 ```python
 import os
-from trainxray import TrainingTimeline, OperatorCapture, compile_with_provenance
+import torch
+from trainxray import OperatorCapture, TrainingTimeline, compile_with_provenance
 
-timeline = TrainingTimeline(device)
-operator_capture = OperatorCapture()
+is_operators = os.environ.get("TRAINXRAY_OPERATORS") == "1"
+is_provenance = os.environ.get("TRAINXRAY_PROVENANCE") == "1"
 
-if os.environ.get("TRAINXRAY_PROVENANCE") == "1":
-    model_loss = compile_with_provenance(model_loss, mode="reduce-overhead")
+if is_provenance:
+    train_step_mod = compile_with_provenance(loss_module, mode="reduce-overhead")
+elif not is_operators:
+    train_step_mod = torch.compile(loss_module, mode="reduce-overhead")
+else:
+    train_step_mod = loss_module
 
-for step in range(num_steps):
-    with timeline.step(step):
-        with operator_capture.step(step):
-            with timeline.phase("forward_loss"):
-                loss = model_loss(batch)
-            with timeline.phase("backward"):
-                loss.backward()
-            with timeline.phase("optimizer_step"):
-                optimizer.step()
+with (
+    TrainingTimeline(device) as timeline,
+    OperatorCapture(loss_module, device) as operator_capture,
+):
+    for step in range(num_steps):
+        timeline.begin_step(step)
+        timeline.phase("data_to_device")
+        x, y = cpu_x.to(device, non_blocking=True), cpu_y.to(device, non_blocking=True)
+
+        timeline.phase("forward_loss")
+        if not is_operators:
+            torch.compiler.cudagraph_mark_step_begin()
+        loss = train_step_mod(x, y)
+
+        timeline.phase("backward")
+        loss.backward()
+
+        timeline.phase("gradient_processing")
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+
+        timeline.phase("optimizer")
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        operator_capture.step()
+        timeline.end_step()
+
+torch.cuda.synchronize(device)
 ```
 
 For standard `torch.profiler` traces, `trainxray.pytorch.training_profiler` wraps `torch.profiler.profile` with shape/memory/stack toggles and operator table export.
+
+## Demo Model & Example (`examples/train_transformer.py`)
+
+[examples/train_transformer.py](examples/train_transformer.py) is a self-contained, zero-download PyTorch decoder-only Transformer (`MiniGPT`: `RMSNorm`, causal `F.scaled_dot_product_attention`, `SwiGLUMLP`, and fused `AdamW`, wrapped in `CausalLMLoss`) using deterministic synthetic token batches. See [examples/README.md](examples/README.md) for all flags.
+
+```bash
+# Run standalone (zero profiling overhead)
+uv run python examples/train_transformer.py --steps 10
+
+# 1. Layered capture (compiled reduce-overhead + GPU markers + 20 Hz py-spy stacks)
+uv run trainxray capture --layers --cpu-rate 20 --metrics-backend none \
+  --output trainxray_runs/demo-layers -- python examples/train_transformer.py --steps 20
+
+# 2. Deep eager module & ATen operator attribution
+uv run trainxray capture --operators --cpu-rate 20 --metrics-backend none \
+  --output trainxray_runs/demo-operators -- python examples/train_transformer.py --steps 8
+
+# 3. Compiled FX/Inductor & CUDA graph provenance
+uv run trainxray capture --provenance --cpu-rate 20 --metrics-backend none \
+  --output trainxray_runs/demo-provenance -- python examples/train_transformer.py --steps 8
+
+# 4. Bounded flight recorder with straggler-triggered dumps (80 ms stall on step 60)
+uv run trainxray capture --layers --flight --baseline-step 8 --metrics-backend none \
+  --output trainxray_runs/demo-flight -- python examples/train_transformer.py --steps 65 --inject-stall-step 60 --stall-ms 80 --log-every 100
+```
+
+## Tracing Results & Workbench Showcase
+
+All results and screenshots below were captured from [examples/train_transformer.py](examples/train_transformer.py) (`MiniGPT`, `23,599,616` parameters, `6` layers, `d_model=512`, `8` heads, `vocab_size=4096`, batch `16 x 256`, `bfloat16` AMP, fused `AdamW`) on a single **NVIDIA GeForce RTX 5070 Ti** (driver `595.99.02`, CUDA/CUPTI `13.0`, PyTorch `2.14.1+cu130`).
+
+### Workbench Views
+
+**1. Dual Flamegraph Workbench (`--operators`, steady-state Steps 1–7)** — GPU Model → Kernel hierarchy (`100.00%` source coverage across `4,810` kernels) paired with sampled CPU Python stacks and the interactive Frame Inspector (`Backward -> model -> blocks -> 3 -> attn`, `qkv_proj` / `out_proj` breakdown, direct CUPTI correlation):
+
+![GPU and CPU Flamegraph Workbench](docs/images/flamegraph-workbench.png)
+
+**2. Aligned CPU/GPU Timeline (`--layers`, Step 5 zoom)** — Synchronized CPU submission vs. GPU stream step/phase lanes, `cudaStreamSynchronize` (`28.1 ms`) triggered by host `.item()` logging, `GPU 0 · stream 7` CUDA kernels, and `py-spy` stack samples:
+
+![Aligned CPU and GPU Timeline View](docs/images/timeline-view.png)
+
+**3. Split View with Compiled Provenance (`--provenance`, Step 3)** — Compiled GPU Model → Kernel flamegraph (`99.78%` source coverage across `12,927` kernels), Host Dispatch & CUDA API flamegraph, synchronized timeline, and `Graph capture source` inspector for CUDA Graph-replayed `blocks.1.attn.qkv_proj` (`aten::mm`):
+
+![Split Flamegraph and Timeline View with Compiled Provenance](docs/images/split-view.png)
+
+### Capture Modes & Artifact Sizes
+
+Every run completed with `valid_complete: true`, `analysis_complete: true`, `0` dropped CUPTI records, `0` buffer starvation, and `0` parse errors:
+
+| Mode | Workload | Wall Time | Captured Events | GPU Kernels | GPU Busy Union / Span | `trace.json` | `trace.pftrace.gz` | `timeline.html` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `--layers` (`--cpu-rate 20`) | 20 steps, compiled (`reduce-overhead`) | `3.98 s` | `35,522` | `5,576` | `189.30 ms` / `1,812.06 ms` (`10.45%`) | `14.11 MB` | `522.09 KB` | `1.38 MB` |
+| `--operators` (`--cpu-rate 20`) | 8 steps, eager diagnostic | `2.52 s` | `94,115` | `4,810` | `97.98 ms` / `1,344.38 ms` (`7.29%`) | `71.10 MB` | `1.61 MB` | `4.20 MB` |
+| `--provenance` (`--cpu-rate 20`) | 8 steps, compiled (`reduce-overhead`) | `8.93 s` | `279,603` | `12,927` | `528.65 ms` / `6,977.91 ms` (`7.58%`) | `177.08 MB` | `3.11 MB` (~57× smaller) | `7.92 MB` |
+| `--layers --flight` | 65 steps, compiled + stall on step 60 | `4.01 s` | `106,302` (seen) | `6,120` (online) | `607.23 ms` / `2,162.19 ms` (`28.08%`) | `31.27 MB` | `1.13 MB` | `2.48 MB` |
+
+> Whole-span busy percentage above includes initial `torch.compile` / startup idle gaps; inside steady-state Steps 1–19 of `--layers`, GPU busy union is `176.2 ms` over `220.40 ms` (`80.0%` active stream span). GPU busy union measures non-empty device activity intervals, not SM occupancy or hardware utilization.
+
+### Step & Phase Timeline Metrics (`--layers`)
+
+- **Step 0 compilation outlier vs. steady state**: Step 0 took `812.51 ms` CPU (`812.43 ms` GPU span, `9.45 ms` GPU busy) during initial Inductor + CUDA Graph capture. Across steady-state Steps 1–19, CPU step submission median was **`2.45 ms`** (`1.97–47.14 ms`, with spikes on `--log-every 5` `.item()` sync steps), while GPU step execution median was **`9.44 ms`** (`9.26 ms` GPU busy union, `272` kernels/step).
+- **Clock alignment & CPU sampling**: `5` CUPTI/realtime clock anchors (`180 ns` max bracket uncertainty, `71 ns` offset range). `py-spy` (`20 Hz`) ran `80` attempts with `69` successful dumps (`135` Python thread stack samples) and `11` startup/teardown errors.
+- **Synchronization & internal gaps**: `713` synchronization intervals totaled `279.38 ms` wait, of which **`274.31 ms`** overlapped useful GPU work (`5.08 ms` unoverlapped). Across `5,802` internal GPU gaps totaling `1,622.76 ms` (max `771.42 ms` during compilation), steady-state Steps 1–19 had `5,321` gaps totaling `44.19 ms` (median `0.1 µs`, max `19.28 ms`).
+
+Steady-state per-phase breakdown (Steps 1–19 medians in `demo-layers`):
+
+| Phase | CPU Submission (median) | GPU Stream Span (median) | GPU Busy Union (median) | GPU Kernels / Step |
+| --- | --- | --- | --- | --- |
+| `data_to_device` | `0.166 ms` | `0.009 ms` | `0.003 ms` | `0` |
+| `forward_loss` | `0.380 ms` | `2.613 ms` | `2.591 ms` | `92` |
+| `backward` | `0.996 ms` | `5.590 ms` | `5.472 ms` | `168` |
+| `gradient_processing` | `0.330 ms` | `0.331 ms` | `0.325 ms` | `10` |
+| `optimizer` | `0.190 ms` | `0.869 ms` | `0.865 ms` | `2` |
+| `logging_eval_checkpoint` (`n=4`) | `32.744 ms` | `0.068 ms` | `0.001 ms` | `0` |
+
+### Top GPU Kernel Hotspots & Temporal Drift (`--layers`)
+
+| Kernel (`describe_kernel` / raw family) | Count | Summed GPU | p50 | p99 | Wasserstein Drift |
+| --- | --- | --- | --- | --- | --- |
+| `BF16 GEMM (ReLU-named variant)` (`cutlass_80_tensorop_bf16...`, tile variant 1) | `589` | `38.100 ms` | `0.0677 ms` | `0.1924 ms` | `0.0029` |
+| `BF16 GEMM (ReLU-named variant)` (`cutlass_80_tensorop_bf16...`, tile variant 2) | `589` | `37.760 ms` | `0.0669 ms` | `0.1848 ms` | `0.0032` |
+| `BF16 GEMM (ReLU-named variant)` (`cutlass_80_tensorop_bf16...`, tile variant 3) | `475` | `35.305 ms` | `0.0688 ms` | `0.1913 ms` | `0.0218` |
+| `multi_tensor_apply_kernel<FusedAdamMathFunctor...>` (fused `AdamW`) | `20` | `17.279 ms` | `0.8640 ms` | `0.8675 ms` | `0.0017` |
+| `pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel` | `114` | `7.536 ms` | `0.0661 ms` | `0.0669 ms` | `0.0024` |
+| `Triton fused Multiply` (`triton_poi_fused__unsafe_view_mul_silu_silu_backward_view_6`) | `114` | `5.208 ms` | `0.0456 ms` | `0.0475 ms` | `0.0056` |
+| `multi_tensor_apply_kernel<BinaryOpScalarTensorFunctor...>` (grad norm scaling) | `20` | `4.237 ms` | `0.2118 ms` | `0.2163 ms` | `0.0055` |
+| `BF16 GEMM (ReLU-named variant)` (`cutlass_80_tensorop_bf16...`, tile variant 4) | `114` | `3.130 ms` | `0.0274 ms` | `0.0280 ms` | `0.0055` |
+| `pytorch_flash::flash_fwd_kernel` | `114` | `2.896 ms` | `0.0252 ms` | `0.0269 ms` | `0.0031` |
+| `Triton fused Add + Multiply` (`triton_per_fused...rsqrt_8`, RMSNorm) | `209` | `2.829 ms` | `0.0138 ms` | `0.0172 ms` | `0.0113` |
+
+*(Note: `cutlass_80_tensorop_bf16_s16816gemm_relu_bf16...` is a vendor CUTLASS kernel name serving plain `aten::mm` projections in `MiniGPT`, not an activation in the model.)*
+
+### Deep Module & Operator Attribution (`--operators`)
+
+`OperatorCapture` recorded `8,824` eager ATen operator calls (`4,570` launching GPU kernels) across `8` steps:
+- **Kernel attribution coverage**: **`100.00%`** (`4,810 / 4,810` kernels) matched via direct CUPTI external correlation; **`89.81%`** (`4,320 / 4,810` kernels) carried exact forward/backward `nn.Module` ownership (`490` optimizer/gradient-clipping kernels outside model modules).
+
+Top attributed operator groups (ranked by attributed GPU interval-union duration):
+
+| Operator | Module Path (`Type`) | Calls | Kernels | GPU Busy Union | Logical Tensor Footprint | Est. GEMM TFLOP/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| `aten::_fused_adamw_` | — (optimizer) | `8` | `8` | `6.935 ms` | `3,020.8 MB` | — |
+| `aten::mm` | `model.lm_head` (`Linear`) | `24` | `24` | `4.621 ms` | `1,006.6 MB` | `89.22` |
+| `aten::add` | — (grad / residual) | `256` | `256` | `2.489 ms` | `6,241.1 MB` | — |
+| `aten::_to_copy` | `<root>` (`CausalLMLoss`) | `16` | `16` | `1.980 ms` | `1,610.6 MB` | — |
+| `aten::mm` | `model.blocks.4.attn.qkv_proj` (`Linear`) | `24` | `24` | `1.764 ms` | `440.4 MB` | `87.64` |
+| `aten::mm` | `model.blocks.1.attn.qkv_proj` (`Linear`) | `24` | `24` | `1.763 ms` | `440.4 MB` | `87.70` |
+| `aten::mm` | `model.blocks.5.attn.qkv_proj` (`Linear`) | `24` | `24` | `1.762 ms` | `440.4 MB` | `87.74` |
+| `aten::_foreach_mul_` | — (grad clipping) | `8` | `8` | `1.762 ms` | `755.2 MB` | — |
+
+*(Logical tensor bytes are input/output tensor size estimates, not measured DRAM bandwidth; dense GEMM TFLOP/s is derived from attributed GPU interval unions.)*
+
+### Compiled FX/Inductor & CUDA Graph Provenance (`--provenance`)
+
+- **Coverage**: **`99.78%`** (`12,898 / 12,927` GPU kernels) have recorded operation/source lineage (`11,099` direct runtime correlations + `1,799` CUDA Graph replay nodes via `graph_node_source`; `29` remain explicitly unassigned).
+- **Compiler artifacts**: `299` captured FX graph nodes, `30` unique Inductor origin symbols, and `4,724` symbol-matched kernels across compiled forward and backward graphs.
+- **Example fused Inductor Triton kernels** mapped back to FX/ATen ops & modules:
+  - `inductor::triton_per_fused_embedding_dense_backward_sum_view_17` (`1,256` kernels, `56.398 ms` GPU union, `graph_node_source: true`)
+  - `inductor::triton_poi_fused__unsafe_view_mul_silu_silu_backward_view_6` (`672` kernels, `34.829 ms`, SwiGLU backward)
+  - `inductor::triton_poi_fused__unsafe_view_mul_silu_7` (`672` kernels, `33.009 ms`, SwiGLU forward)
+  - `inductor::triton_poi_fused__to_copy_t_9` (`lm_head`, `632` kernels, `26.385 ms`)
+  - `inductor::triton_poi_fused__to_copy_t_3` (`blocks.0.attn.qkv_proj`, `632` kernels, `24.197 ms`)
+
+### Flight Recorder & Straggler Detection (`--layers --flight`)
+
+With `--baseline-step 8` and a simulated `80 ms` CPU data-loading stall injected at step `60` across a `65`-step run:
+- **Online step statistics**: `65` steps tracked online with median **`9.302 ms`** (`MAD = 0.023 ms`).
+- **Triggered ring-buffer dumps (`dumps_written: 2`)**:
+  1. `dump_index: 0` (`reason: "baseline"`, `step: 8`, `1,077` events)
+  2. `dump_index: 1` (`reason: "straggler"`, `step: 60`, `85,142` events) — Step `60` spiked to **`86.191 ms`**, with phase breakdown isolating **`data_to_device: 80.818 ms`** (`forward_loss: 0.722 ms`, `backward: 3.777 ms`, `gradient_processing: 0.459 ms`, `optimizer: 0.270 ms`).
+
+<details>
+<summary>Sample <code>summary.json</code> excerpt (<code>demo-provenance</code>)</summary>
+
+```json
+{
+  "mode": "full",
+  "valid_complete": true,
+  "analysis_complete": true,
+  "event_count": 279603,
+  "gpu_devices": [
+    {
+      "pid": 347634,
+      "device": 0,
+      "busy_ms": 528.653,
+      "activity_span_ms": 6977.910
+    }
+  ],
+  "attribution": {
+    "complete": false,
+    "coverage": {
+      "kernel_count": 12927,
+      "matched_kernel_count": 12898,
+      "direct_exact_kernel_count": 11099,
+      "graph_node_source_kernel_count": 1799,
+      "unmatched_kernel_count": 29,
+      "any_source_kernel_fraction": 0.9977566334029551
+    }
+  },
+  "compiler_provenance": {
+    "complete": true,
+    "origin_symbol_count": 30,
+    "symbol_matched_kernel_count": 4724
+  }
+}
+```
+
+</details>
 
 ## Documentation
 
