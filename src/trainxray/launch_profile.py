@@ -206,7 +206,9 @@ def _node_resolver(
 
 
 def build_launch_profile(
-    directory: Path, events: Iterable[dict[str, Any]]
+    directory: Path,
+    events: Iterable[dict[str, Any]],
+    kernel_stacks: dict[tuple[int, int, int], int] | None = None,
 ) -> tuple[dict[str, Any], dict[tuple[int, int, str], list[int]], dict]:
     """Join kernels to launch stacks. Returns (summary, aggregate, stacks_by_pid)."""
     directory = Path(directory)
@@ -260,6 +262,13 @@ def build_launch_profile(
         by_source[source][0] += duration
         by_source[source][1] += 1
         if stack_id is not None:
+            if kernel_stacks is not None:
+                key = (
+                    pid,
+                    event.get("correlation", 0),
+                    event.get("graph_node_id") or 0,
+                )
+                kernel_stacks[key] = stack_id
             entry = aggregate[(pid, stack_id, event["name"])]
             entry[0] += duration
             entry[1] += 1
@@ -446,11 +455,39 @@ def encode_pprof(aggregate, stacks_by_pid) -> bytes:
     return bytes(body)
 
 
+def launch_sites(
+    stacks_by_pid: dict, kernel_stacks: dict[tuple[int, int, int], int], files: set[str]
+) -> dict[tuple[int, int, int], tuple[str, int]]:
+    """(pid, correlation, graph node) -> innermost frame inside a generated module."""
+    sites: dict[tuple[int, int, int], tuple[str, int]] = {}
+    memo: dict[tuple[int, int], tuple[str, int] | None] = {}
+    for key, stack_id in kernel_stacks.items():
+        memo_key = (key[0], stack_id)
+        if memo_key not in memo:
+            frames = stacks_by_pid.get(key[0], {}).get(stack_id, [])
+            frame = next((f for f in frames if f[0] in files), None)
+            memo[memo_key] = (frame[0], int(frame[2])) if frame else None
+        if memo[memo_key] is not None:
+            sites[key] = memo[memo_key]
+    return sites
+
+
 def export_launch_profile(
-    directory: Path, events: Iterable[dict[str, Any]], requested: bool
+    directory: Path,
+    events: Iterable[dict[str, Any]],
+    requested: bool,
+    collect: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     directory = Path(directory)
-    summary, aggregate, stacks_by_pid = build_launch_profile(directory, events)
+    kernel_stacks: dict[tuple[int, int, int], int] | None = (
+        {} if collect is not None else None
+    )
+    summary, aggregate, stacks_by_pid = build_launch_profile(
+        directory, events, kernel_stacks
+    )
+    if collect is not None:
+        collect["kernel_stacks"] = kernel_stacks
+        collect["stacks_by_pid"] = stacks_by_pid
     summary["requested"] = requested
     if requested and not summary["present"]:
         summary["health_issues"].append(

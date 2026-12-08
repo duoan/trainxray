@@ -601,9 +601,29 @@ def export_capture(capture_dir: Path) -> dict[str, Any]:
         )
     from trainxray.launch_profile import export_launch_profile
 
+    launch_data: dict[str, Any] = {}
     summary["launch_stacks"] = export_launch_profile(
-        capture_dir, events, bool(manifest.get("launch_stacks", False))
+        capture_dir, events, bool(manifest.get("launch_stacks", False)), launch_data
     )
+    if any(capture_dir.glob("compiled-modules-*.jsonl")):
+        from trainxray.launch_profile import launch_sites
+        from trainxray.static_provenance import load_static_origins, static_attribution
+
+        static_issues: list[str] = []
+        origins = load_static_origins(capture_dir, static_issues)
+        sites = (
+            launch_sites(
+                launch_data["stacks_by_pid"],
+                launch_data["kernel_stacks"],
+                origins["files"],
+            )
+            if launch_data.get("kernel_stacks")
+            else None
+        )
+        static = static_attribution(events, origins, sites)
+        static["launch_sites_used"] = sites is not None
+        static["issues"] = static_issues[:20]
+        summary["static_provenance"] = static
     summary["analysis_complete"] = all(
         not summary[key]["requested"] or summary[key]["complete"]
         for key in ("attribution", "compiler_provenance", "launch_stacks")

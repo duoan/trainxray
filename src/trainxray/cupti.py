@@ -299,6 +299,7 @@ def capture(
     agent: str | None = None,
     agent_http: str | None = None,
     auto_steps: bool = False,
+    static_provenance: bool = True,
 ) -> int:
     """Run one process with environment-only injection and validate its capture."""
     if operators and provenance:
@@ -364,6 +365,9 @@ def capture(
     if auto_steps:
         env["TRAINXRAY_AUTO_STEPS"] = "1"
         env["TRAINXRAY_MARKERS"] = "1"
+    if static_provenance:
+        env["TRAINXRAY_STATIC_PROVENANCE"] = "1"
+    if auto_steps or static_provenance:
         package_root = Path(__file__).resolve().parent
         env["PYTHONPATH"] = os.pathsep.join(
             part
@@ -416,6 +420,7 @@ def capture(
         "torchseq_build_issue": torchseq_reason or None,
         "agent": agent_info or None,
         "auto_steps": auto_steps,
+        "static_provenance": static_provenance,
         "launcher": launcher,
         "provenance_schema_version": 2 if provenance else None,
         "execution_mode": "eager diagnostic" if operators else "workload default",
@@ -673,6 +678,13 @@ def main() -> None:
         "autograd and module hooks injected via sitecustomize)",
     )
     run.add_argument(
+        "--no-static-provenance",
+        dest="static_provenance",
+        action="store_false",
+        help="Do not embed module/source origins in Inductor-generated code "
+        "(compile-cache compatible; on by default, compile-time cost only)",
+    )
+    run.add_argument(
         "--agent",
         default=None,
         metavar="auto|SOCKET",
@@ -764,6 +776,7 @@ def main() -> None:
                     agent=args.agent,
                     agent_http=args.agent_http,
                     auto_steps=args.auto_steps,
+                    static_provenance=args.static_provenance,
                 )
             )
         elif args.action == "publish":

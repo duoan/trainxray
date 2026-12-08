@@ -312,6 +312,17 @@ flowchart TD
 - 二次启动命中编译缓存时模块级归因覆盖率与冷启动一致（`≥ 99%` GPU 时间）。
 - 稳态 overhead 等同默认 CUPTI（`≤ 1.0%`），CUDA Graph 完整保留。
 
+#### 进展：P4（2026-12-07）
+- **实现比设计 2 更简单**：不需要旁路缓存。Inductor 在 wrapper 里每个 kernel 调用点上方都会写 `Source Nodes … Original ATen` 注释（由 `get_kernel_metadata` 生成）。我们包装这个函数，追加一行 `trainxray-origin` JSON（module 路径+类、最内层用户代码帧、ATen、fwd/bwd；bwd 取自 AOTAutograd 的 `fwd_nn_module_stack`）。注释是生成代码的一部分，会随 FX graph cache 一起存储，缓存命中时原样复用。它不进入 cache key，因此不会引发重编译。
+- **注入方式**：复用 P1 的 sitecustomize，新增通用 post-import hook 机制。因为 `get_kernel_metadata` 被 `ir` / `codegen.triton` 以名字直接导入，所以要在这些模块导入后分别替换。另外 `PyCodeCache.load_by_key_path` 会记录本进程加载的生成模块，冷热路径都会经过。报告端只把这些文件当文本解析，从不导入执行。
+- **运行时合成**：triton kernel 按 CUPTI 名字匹配；extern kernel（cuBLAS / flash 等）对 CUPTI 是匿名的，只能经 P2 launch stack 定位到生成文件中的行号来解析。跨模块融合时取最近公共模块。
+- **开销**：默认开启后稳态开销不变（n=5：CUPTI compiled +0.86%、eager +1.23%；launch-stacks +0.90% / +1.19%）。
+- **验收**：train_transformer 编译态，新 cache 冷启动 / 热启动，编译代码 GPU 时间归因覆盖率分别为 99.98% / 99.96%，且 cache 全程开启。生成代码以外的时间（eager optimizer、梯度裁剪）单独列出，由 P2 按代码行归因。
+- **限制**：
+  - 不开 `--launch-stacks` 时只能归因 triton kernel，此时报告不给出“编译代码覆盖率”，避免分母失真。
+  - trainxray 安装之前编译进缓存的代码不含注释，要等下次重编译才会有。
+  - 设计 4（vLLM / SGLang）未验证。
+
 ---
 
 ### P5：硬件层与集群指标层（解决 G7）

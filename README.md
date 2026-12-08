@@ -269,6 +269,19 @@ uv run trainxray capture --flight --auto-steps -- python examples/plain_train.py
 
 `examples/plain_train.py` has no trainxray code. All 60 steps are found, and the injected 80 ms stall at step 40 lands in `data` (80.9 ms) and is flagged as a straggler. On the compiled Transformer example, run with `--no-timeline`, the median steady-state step is 9.360 ms auto vs 9.291 ms manual (0.7% apart), with 0 recompiles. Overhead is within noise of plain flight mode (`benchmarks/results/rtx5070ti-auto-steps.json`): compiled +0.81% vs +0.87%, eager +1.19% vs +1.19%. Phase durations are host-side spans, so time spent blocked on a full CUDA launch queue lands in whichever phase hits it. Use GPU markers or kernel layers for device-side phase cost.
 
+### Compile-cache-compatible module provenance (default)
+
+Every capture wraps Inductor's kernel-metadata hook through the injected `sitecustomize`. Each kernel launch in the generated wrapper gets one more comment line: the origin nodes' module paths and classes, user source frames, ATen ops, and forward/backward flag, as compact JSON. Because this lives inside the generated code, **it is stored in Inductor's FX graph cache**. A later process that hits the cache loads the same code, comments included, so caches stay on and nothing recompiles. The comment doesn't change any cache key. Generated modules loaded by the process are listed in `compiled-modules-PID.jsonl` and parsed as text, never imported. Inductor-named triton kernels resolve by CUPTI name. Extern kernels (cuBLAS, cuDNN, flash attention) resolve through their launch site in the generated module, so they need `--launch-stacks`. `summary.json["static_provenance"]` holds GPU time by module (forward/backward) and by user source line. Kernels fused across modules go to the lowest common module.
+
+Compiled Transformer example, fresh Inductor cache, `--launch-stacks`:
+
+| run | wall | compiled-code GPU time attributed | outside compiled regions |
+| --- | --- | --- | --- |
+| cold (compiles) | 16.3 s | 99.98% | 48 ms (eager `optimizer.step`, `clip_grad_norm_`; attributed by launch stacks) |
+| warm (cache hit) | 6.9 s | 99.96% | 48 ms |
+
+Disable it with `--no-static-provenance`. Code compiled *before* trainxray was installed has no origin comments until it is next recompiled. Those kernels show up as unattributed, and the report counts modules with and without origins. The older `compile_with_provenance` remains as a heavier diagnostic mode: caches off, FX dumps, operator capture.
+
 ### Multi-rank diagnosis (`torchrun`, `trainxray diagnose`)
 
 `trainxray capture -- torchrun ...` recognizes the launcher (`torchrun`, `python -m torch.distributed.run`, `deepspeed`, `accelerate`). It instruments only the rank processes: those that have `RANK` set and descend from the launcher. A rank's own helper processes (Inductor compile workers, DataLoader workers) are excluded, because their ancestor rank has already claimed capture. Each collector records its torchrun identity, and trace processes are labelled and ordered by rank.

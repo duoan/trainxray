@@ -186,16 +186,25 @@ def install(torch: Any) -> AutoSteps:
     return auto
 
 
-class _TorchImportWatcher:
-    """Meta-path finder that runs ``install`` right after ``import torch`` finishes."""
+_post_import: dict[str, list[Any]] = {}
+
+
+class _PostImportWatcher:
+    """Meta-path finder that runs callbacks right after named modules finish importing."""
+
+    def __init__(self) -> None:
+        self.busy: set[str] = set()
 
     def find_spec(self, name: str, path: Any = None, target: Any = None) -> Any:
-        if name != "torch":
+        if name not in _post_import or name in self.busy:
             return None
         import importlib.util
 
-        sys.meta_path.remove(self)
-        spec = importlib.util.find_spec("torch")
+        self.busy.add(name)
+        try:
+            spec = importlib.util.find_spec(name)
+        finally:
+            self.busy.discard(name)
         if (
             spec is None
             or spec.loader is None
@@ -207,20 +216,39 @@ class _TorchImportWatcher:
 
         def exec_module(module: Any) -> None:
             original(module)
-            try:
-                install(module)
-            except Exception as exc:  # never break the training script
-                print(f"trainxray: auto-steps disabled: {exc!r}", file=sys.stderr)
+            for callback in _post_import.pop(name, []):
+                try:
+                    callback(module)
+                except Exception as exc:  # never break the training script
+                    print(
+                        f"trainxray: post-import hook for {name} failed: {exc!r}",
+                        file=sys.stderr,
+                    )
 
         loader.exec_module = exec_module  # type: ignore[method-assign]
         return spec
 
 
-def install_on_torch_import() -> None:
-    if os.environ.get("TRAINXRAY_AUTO_STEPS") != "1":
+_watcher: _PostImportWatcher | None = None
+
+
+def after_import(name: str, callback: Any) -> None:
+    """Run ``callback(module)`` now if ``name`` is imported, else right after it is."""
+    global _watcher
+    module = sys.modules.get(name)
+    if module is not None and name not in _post_import:
+        callback(module)
         return
-    torch = sys.modules.get("torch")
-    if torch is not None and hasattr(torch, "optim"):
-        install(torch)
-    else:
-        sys.meta_path.insert(0, _TorchImportWatcher())
+    _post_import.setdefault(name, []).append(callback)
+    if _watcher is None:
+        _watcher = _PostImportWatcher()
+        sys.meta_path.insert(0, _watcher)
+
+
+def install_on_torch_import() -> None:
+    if os.environ.get("TRAINXRAY_AUTO_STEPS") == "1":
+        after_import("torch", install)
+    if os.environ.get("TRAINXRAY_STATIC_PROVENANCE") == "1":
+        from trainxray.static_provenance import install as install_static
+
+        after_import("torch", lambda _torch: install_static())
